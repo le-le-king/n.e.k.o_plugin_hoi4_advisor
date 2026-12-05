@@ -79,6 +79,7 @@ def test_shared_singleton_and_pid_adoption(tmp_path):
     assert s2 is s                                    # 同一数据目录只有一个实例
     # pid 文件指向一个活着的进程（自己）→ 认领，不再拉（bindir 里根本没有 exe，拉会失败）
     import os
+    s.outdir.mkdir(parents=True, exist_ok=True)
     for role in R.ROLES:
         (s.outdir / f"{role}.pid").write_text(str(os.getpid()), encoding="ascii")
     assert R._pid_alive(os.getpid())
