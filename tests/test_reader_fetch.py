@@ -48,8 +48,8 @@ def test_fetch_missing_and_verify(fake_release, tmp_path):
     bindir = tmp_path / "bin"
     log = []
     msg = RF.ensure_readers(bindir, "v9", progress=lambda d, t, m: log.append(m),
-                            manifest=manifest, release_url=(src / "{name}").as_uri(),
-                            raw_url=(src / "missing" / "{name}").as_uri())
+                            manifest=manifest, release_url=src.as_uri() + "/{name}",
+                            raw_url=src.as_uri() + "/missing/{name}")
     assert msg.startswith("已拉取 3 个程序")
     assert all((bindir / n).is_file() for n in RF.FILES)
     assert log and "已就位" in log[-1]
@@ -64,8 +64,8 @@ def test_bad_hash_not_written(fake_release, tmp_path):
     bad[RF.FILES[0]] = "0" * 64
     bindir = tmp_path / "bin2"
     with pytest.raises(RF.FetchError, match="哈希不对"):
-        RF.ensure_readers(bindir, "v9", manifest=bad, release_url=(src / "{name}").as_uri(),
-                          raw_url=(src / "{name}").as_uri())
+        RF.ensure_readers(bindir, "v9", manifest=bad, release_url=src.as_uri() + "/{name}",
+                          raw_url=src.as_uri() + "/{name}")
     assert not (bindir / RF.FILES[0]).exists()
     assert not list(bindir.glob("*.part"))
 
