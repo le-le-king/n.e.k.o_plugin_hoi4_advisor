@@ -3714,14 +3714,29 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         for row in fronts:
             ents = []
             if snap_rows is not None and int(row["id"]) in snap_rows:
-                # reader 版：段的省名单/边境对来自快照，不读 DLL
+                # reader 版：段的省名单/边境对来自快照，不读 DLL；下面照旧算敌我（12-06 真机：
+                # 第一版直接 append 字典，后面的五元组解包炸成 "expected 5, got 4"）
                 for s in snap_rows[int(row["id"])].get("secs") or []:
-                    own = {int(p) for p in (s.get("own") or [])}
+                    own_set = {int(p) for p in (s.get("own") or [])}
                     pairs = {int(p) for p in (s.get("pairs") or [])}
+                    ent = {"idx": int(s.get("idx") or 0), "sid": int(s.get("sid") or 0),
+                           "provs_our": own_set, "provs": own_set | pairs}
                     n_secs += 1
-                    ents.append({"idx": int(s.get("idx") or 0), "sid": int(s.get("sid") or 0),
-                                 "provs_our": own, "provs": own | pairs})
-                by_front.append((int(row["id"]), ents))
+                    side = [p for p in ent["provs_our"] if prov_ctrl.get(p) in friendly]
+                    if not side:
+                        continue
+                    own = [p for p in side if prov_ctrl.get(p) == ger_id]
+                    ally = [p for p in side if prov_ctrl.get(p) != ger_id]
+                    enemy_ctrl: dict[int, int] = {}
+                    for p in ent["provs"]:
+                        c = prov_ctrl.get(p)
+                        if c and c not in friendly:
+                            enemy_ctrl[c] = enemy_ctrl.get(c, 0) + 1
+                    if not enemy_ctrl:
+                        continue
+                    ents.append((ent, side, own, ally, enemy_ctrl))
+                if ents:
+                    by_front.append((int(row["id"]), ents))
                 continue
             # 前线归属已在前线层面判过（side_front_scan），这里不再逐段采样，省 85 条读/段
             for ent in ed._front_scan(ag, cfg, row["front"]):
