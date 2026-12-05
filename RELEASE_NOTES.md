@@ -1,3 +1,9 @@
+0.17.3 一键拉取读内存程序（2026-12-06）
+
+- 点「启动游戏」：找游戏目录之后自动从 hoi4-reader 的 GitHub Release 拉取三个小程序（SHA-256 校验，对不上不落地）并启动；失败退回 DLL 读取不拦启动
+- reader_mode 默认开，reader_release 可配；network:connect 的 hosts 加上 GitHub 下载域
+- 面板启动清单多一项「拉取并启动读内存程序」
+
 0.17.2 读国策、读事件（2026-12-05）
 
 - 国策树：从游戏文件 + 本地化读出天数/前置/互斥/后续；hoi4_focus now 报还剩几天和解锁什么，list 每项带天数，新增 tree
