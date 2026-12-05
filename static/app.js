@@ -1112,6 +1112,7 @@
     if (w && w.hwnd) parts.push('任务窗：' + (w.visible ? '显示' : '隐藏') + '（F9）');
     parts.push('任务：执行中 ' + (t.running || 0) + ' · 完成 ' + (t.done || 0) + (t.failed ? ' · 失败 ' + t.failed : ''));
     if (HUD.events) parts.push('读事件：' + (HUD.events.enabled ? '盯着画面' : '暂停') + '，读到 ' + ((HUD.events.stats || {}).popups || 0) + ' 个弹窗');
+    if (HUD.readers) parts.push(readerText(HUD.readers));
     el.textContent = parts.join(' ｜ ');
     var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');
     if (bL) bL.textContent = c && c.locked ? '解锁（可拖动）' : '锁定（鼠标穿过）';
@@ -1122,7 +1123,17 @@
     try { var hs = await call('panel_hud_status', {}); HUD.chat = hs.chat; HUD.tasks_win = hs.tasks_win; } catch (e) { /* 没开就是没开 */ }
     try { var ts = await call('panel_tasks_status', {}); HUD.tasks = ts.summary || null; } catch (e) { HUD.tasks = null; }
     try { HUD.events = await call('panel_events_status', {}); } catch (e) { HUD.events = null; }
+    try { HUD.readers = await call('panel_reader_status', {}); } catch (e) { HUD.readers = null; }
     renderHud();
+  }
+  function readerText(r) {
+    if (!r || r.error) return '读内存程序：没加载';
+    if (!r.enabled) return '读内存程序：关（reader_mode=false）';
+    var alive = r.processes || r.alive || {};
+    var n = ['provinces', 'fronts', 'units'].filter(function (k) { return alive[k]; }).length;
+    var fresh = r.fresh || {};
+    var age = Math.max(0, Math.round(Number(r.age_max || 0)));
+    return '读内存程序：' + n + '/3 在跑（无窗口，任务管理器里看 hoi4-*.exe）' + (n < 3 ? '，目录 ' + (r.bindir || '') : '');
   }
   function bindHud() {
     var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');

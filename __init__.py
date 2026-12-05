@@ -6328,6 +6328,22 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         return Ok({"ok": True, "rows": hub.tasks.rows(30), "summary": hub.tasks.summary()})
 
     @plugin_entry(
+        id="panel_reader_status",
+        name="读内存程序状态",
+        description="给面板用：三个 hoi4-reader 小程序在不在跑、快照新不新鲜、从哪个目录拉的。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_reader_status(self, **_):
+        live = self._live()
+        rd = getattr(live, "reader", None)
+        if rd is None:
+            return Ok({"ok": False, "error": "reader 模块没加载"})
+        st = await asyncio.to_thread(rd.status)
+        st["ok"] = True
+        st["processes"] = rd.alive()
+        return Ok(st)
+
+    @plugin_entry(
         id="panel_events_status",
         name="读事件状态",
         description="给面板用：盯画面开着没有、OCR 引擎有没有加载、读到几个弹窗。",
