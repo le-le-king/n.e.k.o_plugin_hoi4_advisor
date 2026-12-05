@@ -24,9 +24,19 @@ _SHARED: dict[str, "ReaderSource"] = {}
 
 
 def _pid_alive(pid: int) -> bool:
-    """Windows：这个 pid 还活着吗（OpenProcess + GetExitCodeProcess）。"""
+    """这个 pid 还活着吗。Windows：OpenProcess + GetExitCodeProcess；其它系统：os.kill(pid, 0)。"""
     if not pid or pid <= 0:
         return False
+    if sys.platform != "win32":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except Exception:  # noqa: BLE001
+            return False
     try:
         import ctypes  # noqa: PLC0415
 
@@ -42,7 +52,7 @@ def _pid_alive(pid: int) -> bool:
             return code.value == 259                        # STILL_ACTIVE
         finally:
             k32.CloseHandle(ctypes.c_void_p(h))
-    except Exception:  # noqa: BLE001 非 Windows / 没权限：当不活着
+    except Exception:  # noqa: BLE001 没权限：当不活着
         return False
 
 
