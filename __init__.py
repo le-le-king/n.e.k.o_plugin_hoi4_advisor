@@ -65,6 +65,7 @@ from . import oob as oob_mod
 from . import panel as panel_mod
 from . import places as places_mod
 from . import ptt as ptt_mod
+from . import reader_fetch as reader_fetch_mod
 from . import squads as squads_mod
 from . import taskhub as taskhub_mod
 from . import voiceorder as voiceorder_mod
@@ -557,14 +558,22 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         """0.17.1 reader 版：reader_mode 开着就把三个 exe 拉起来，并每 60 秒看一眼有没有死掉。"""
         cfg = self._cfg or config.load_config()
         self._cfg = cfg
-        if not cfg.get("reader_mode", False):
+        if not cfg.get("reader_mode", True):
             return
         live = self._live()
         rd = live.reader
         if not rd.available():
-            logs.write(config.data_dir(),
-                       f"reader 版：数据目录 {rd.bindir()} 下没有 hoi4-provinces.exe，"
-                       "退回 DLL 读取；把 hoi4-reader 的三个 exe 放进 <数据目录>/reader_bin/")
+            # 0.17.3：缺就在后台从 hoi4-reader 的 Release 拉一次（点「启动游戏」时还会再确保一遍）；
+            # 拉不到只是退回 DLL 读取，不算失败
+            logs.write(config.data_dir(), f"reader 版：{rd.bindir()} 下还没有读内存程序，后台拉取…")
+
+            def _fetched(msg: str) -> None:
+                logs.write(config.data_dir(), f"reader 版后台拉取：{msg}")
+                if msg == "ok" and rd.available():
+                    logs.write(config.data_dir(), f"reader 版已启动：{rd.ensure_running(force=True)}")
+
+            reader_fetch_mod.ensure_async(rd.bindir(), str(cfg.get("reader_release") or "v0.1.0"),
+                                          done=_fetched)
             return
         alive = rd.ensure_running(force=True)
         logs.write(config.data_dir(), f"reader 版已启动：{alive}（快照 {rd.outdir}）")

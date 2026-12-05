@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import atlas, config, save_meta
+from . import atlas, config, logs, save_meta
 
 __all__ = [
     "current_world_id",
@@ -1013,6 +1013,33 @@ def _wait_game_proc(probe=None, wait: float = 15.0, interval: float = 0.8,
         time.sleep(min(interval, max(0.05, left)))
 
 
+def readers_ready(progress=None) -> tuple[str, bool]:
+    """读内存程序（0.17.3）：缺就从 hoi4-reader 的 Release 拉，然后拉起来。
+
+    返回（给启动清单看的一句， 是否就绪）。拉不到/起不来都不算启动失败：
+    读内存会退回 DLL 那条路，只是慢。
+    """
+    from . import reader as _rd
+    from . import reader_fetch as _rf
+
+    cfg = config.load_config()
+    if not cfg.get("reader_mode", True):
+        return "reader_mode 关着：读内存走 DLL", True
+    data_dir = config.data_dir()
+    src = _rd.ReaderSource(data_dir, log=lambda m: logs.write(data_dir, m),
+                           get_cfg=config.load_config, plugin_dir=config.plugin_dir())
+    try:
+        got = _rf.ensure_readers(src.bindir(), release=str(cfg.get("reader_release") or "v0.1.0"),
+                                 progress=progress)
+    except Exception as exc:  # noqa: BLE001
+        logs.write(data_dir, f"读内存程序拉取失败：{type(exc).__name__}: {exc}")
+        return f"拉取失败（{type(exc).__name__}: {str(exc)[:80]}），读内存退回 DLL", False
+    alive = src.ensure_running(force=True)
+    if not all(alive.values()):
+        return f"程序在 {src.bindir()}，但有没起来的：{alive}", False
+    return f"{got}，三个读内存程序已启动", True
+
+
 def _startup_runner(save_path: str, game_dir: str) -> None:
     """四步：找游戏 → 注入代理 → 校验存档 → 对上世界。任一步失败就停。"""
     def bad(phase: str, msg: str) -> None:
@@ -1032,16 +1059,30 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         if game is None or not game.is_dir():
             _startup_step("找游戏目录", False, "没找到")
             return bad("找游戏目录", "没找到游戏目录。点「手动指定」选到 Hearts of Iron IV 那一层。")
-        _startup_set(game_dir=str(game), percent=10.0)
+        _startup_set(game_dir=str(game), percent=8.0)
         _startup_step("找游戏目录", True, str(game))
+        pre_warns: list[str] = []
+
+        # ── 1b. 读内存程序（0.17.3）：一键拉取 hoi4-reader 的三个 exe 并拉起来 ──
+        _startup_set(percent=9.0, phase="拉取读内存程序")
+        try:
+            note_r, ok_r = readers_ready(
+                lambda d, t, m: _startup_set(percent=9.0 + 5.0 * (d / max(1, t)),
+                                             phase=f"拉取读内存程序：{m}"))
+        except Exception as exc:  # noqa: BLE001 这一步永不拦启动
+            note_r, ok_r = f"{type(exc).__name__}: {exc}", False
+        _startup_step("拉取读内存程序", ok_r, note_r)
+        if not ok_r:
+            pre_warns.append(note_r)
+        _startup_set(percent=14.0)
 
         # ── 2. 游戏进程 ──
         # 「等」是真的等：最多 15 秒，等的时候进度条在 16%→24% 之间爬，
         # 用户可以在这一步去把游戏打开（以前是查一次，查不到立刻判死）。
-        _startup_set(percent=16.0, phase="等游戏进程")
+        _startup_set(percent=14.0, phase="等游戏进程")
 
         def _tick(elapsed: float) -> None:
-            _startup_set(percent=16.0 + min(8.0, elapsed),
+            _startup_set(percent=14.0 + min(8.0, elapsed),
                          phase=f"等游戏进程（已等 {int(elapsed)} 秒）")
 
         proc = _wait_game_proc(wait=15.0, tick=_tick)
@@ -1050,7 +1091,7 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
             return bad("等游戏进程",
                        "没看到 hoi4.exe。先把游戏开到地图界面（读档或开新局），"
                        "再点「开始启动」重试。")
-        _startup_set(percent=24.0)
+        _startup_set(percent=22.0)
         started_at = float(proc.get("started_at") or 0)
         when = ""
         if started_at > 0:
@@ -1058,7 +1099,7 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         _startup_step("等游戏进程", True, f"pid={proc.get('pid')}{when}")
 
         # ── 3. 版本 / 偏移 ──
-        _startup_set(percent=26.0, phase="校验版本偏移")
+        _startup_set(percent=24.0, phase="校验版本偏移")
         try:
             from . import livegame as _lg
             lg = _lg.LiveGame(config.data_dir(), log=lambda m: None)
@@ -1071,10 +1112,10 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
             return bad("校验版本偏移",
                        f"偏移对不上（{type(exc).__name__}: {exc}）。"
                        f"多半是游戏版本和我这套偏移不一致，只能看不能动。")
-        _startup_set(percent=36.0)
+        _startup_set(percent=34.0)
 
         # ── 4. 注入代理 ──
-        _startup_set(percent=44.0, phase="注入代理")
+        _startup_set(percent=42.0, phase="注入代理")
         try:
             from . import nekoagent as _na
             ag = _na.ensure(wait=25.0)
@@ -1135,7 +1176,7 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
         # 比较换成 `world_mod_state`（归一化 key，叫法不同不算缺）；
         # 真对不上也只是**提示**，不判红 —— 世界数据照样能用，只是地名可能不准。
         _startup_set(percent=88.0, phase="核对世界数据")
-        warns: list[str] = []
+        warns: list[str] = list(pre_warns)
         cur = current_world_id()
         meta = {}
         try:

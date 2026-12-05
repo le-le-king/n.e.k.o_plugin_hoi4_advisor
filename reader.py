@@ -38,7 +38,7 @@ class ReaderSource:
 
     def enabled(self) -> bool:
         try:
-            self.enabled_cached = bool(self._get_cfg().get("reader_mode", False))
+            self.enabled_cached = bool(self._get_cfg().get("reader_mode", True))
         except Exception:  # noqa: BLE001
             self.enabled_cached = False
         return self.enabled_cached

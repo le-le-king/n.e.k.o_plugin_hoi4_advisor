@@ -109,7 +109,8 @@ _DEFAULT_CONFIG = {
     # ── reader 版（0.17.1）────────────────────────
     # 重活（全服版图、前线归属、部队分布）交给外部 hoi4-reader 的三个 exe，插件只读快照；
     # 快照不新鲜时自动退回 DLL 路径。exe 目录：reader_bin_dir → <数据目录>/reader_bin → <插件目录>/reader_bin
-    "reader_mode": False,
+    "reader_mode": True,             # 0.17.3 起默认开：缺程序会在点「启动游戏」时自动拉取
+    "reader_release": "v0.1.0",      # hoi4-reader 的 Release 标签（哈希钉在 reader_fetch.MANIFEST）
     "reader_bin_dir": "",
     # ── 读事件弹窗（0.17.2）──────────────────────
     # 每 events_interval 秒截一帧游戏画面，冒出一大块新东西就 OCR 它：标题/正文/选项，
