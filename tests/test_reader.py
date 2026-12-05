@@ -94,7 +94,7 @@ def test_shared_singleton_and_pid_adoption(tmp_path):
 
 def test_stale_or_not_ok_returns_none(src):
     _R, s = src
-    assert s.control_map(max_age=0.0) is None            # 过期
+    assert s.control_map(max_age=-1.0) is None           # 过期（age 0 > -1；用 0.0 会撞上「刚写的那一瞬」）
     (s.outdir / "fronts.json").write_text(json.dumps({"ok": False, "stamp": time.time(),
                                                        "error": "hoi4.exe not running"}), encoding="utf-8")
     assert s.fronts(max_age=60) is None                  # 游戏没开
