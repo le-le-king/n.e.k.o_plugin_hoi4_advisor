@@ -320,3 +320,5 @@ button.primary:disabled { opacity: .5; }
 .hudrow b { margin-right: 6px; }
 .hudbox .muted { margin-top: 6px; }
 button.small { padding: 4px 10px; font-size: 12px; }
+.donelist li.ck { grid-template-columns: 18px 170px 1fr 110px; }
+.donelist li.ck .ck-detail { line-height: 1.6; word-break: break-all; }

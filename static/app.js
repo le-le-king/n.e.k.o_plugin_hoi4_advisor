@@ -475,6 +475,9 @@
       if (S.startup && S.startup.ready && !S.startup.running && !PHASE2_DONE) {
         renderStartPhase2(rd);
         if (rd.ready) finishStartPhase2(rd, S.startup.save_label, false);
+      } else if (S.startup && S.startup.running && !S.startup.ready) {
+        // 启动流程还在跑时，连游戏那几步也可能已经完成了（游戏早开着）——清单跟着刷新
+        renderChecklist(S.startup, rd);
       }
     } catch (e) { /* 轮询失败静默，下一轮再试 */ }
   }
@@ -1024,6 +1027,7 @@
       $('s0-note').innerHTML = '<b>卡住了：</b>' + esc(p.error);
       $('s0-go').disabled = false;
     } else if (p.ready) {
+      if (PHASE2_DONE) return;          // 已经「现在可以用了」，别盖回去
       $('s0-note').className = 'note';
       $('s0-note').textContent = '存档接上了，正在连游戏…';
     } else {
@@ -1032,28 +1036,52 @@
     }
   }
 
-  // ── 启动清单（0.16.13）：点「启动游戏」立刻把全部项目列出来（灰色待办），
-  //    每项自己的进度条 + 「已完成 / 一共多少」；启动键在跑的时候是灰的 ──
+  // ── 启动清单（0.16.13 → 0.17.5）：点「启动游戏」立刻把全部项目列出来（灰色待办）。
+  //    每行写成一句话：「正在做什么 —— 用什么工具 —— 进度（已完成 / 一共多少）」，
+  //    下面一行小字是工具和说明；每项自己的进度条；启动键在跑的时候是灰的。 ──
   var CHECK_ITEMS = [
-    {k: 'world', label: '读世界（省 / 州 / 国名）'},
-    {k: 'save', label: '读存档'},
-    {k: 'game', label: '连游戏'},
-    {k: 'parse', label: '解析存档（兵力 / 编制）'},
-    {k: 'player', label: '认玩家国家'},
-    {k: 'map', label: '扫全服版图'},
-    {k: 'fronts', label: '算前线结构'}
+    {k: 'world',   label: '读世界',          tool: '资料库生成器 atlas.build_world（读地图 / 州 / 国名 / 邻接）'},
+    {k: 'save',    label: '读存档',          tool: '存档解析器 pdx_parser（读文件头、国家、部队）'},
+    {k: 'reader',  label: '拉取并启动读内存程序', tool: 'hoi4-reader（GitHub Release 下载，SHA-256 校验）→ 三个无窗口 exe'},
+    {k: 'game',    label: '连游戏',          tool: '游戏代理 neko_hoi4_agent.dll（注入 hoi4.exe，TCP 7801）'},
+    {k: 'parse',   label: '解析存档',        tool: '存档解析器 + 兵力架构（save_state / oob）'},
+    {k: 'player',  label: '认玩家国家',      tool: '按存档锚点认国（livegame.locate_named）'},
+    {k: 'map',     label: '扫全服版图',      tool: ''},
+    {k: 'fronts',  label: '算前线结构',      tool: ''}
   ];
+  var READINESS_KEY = {game: 'game', parse: 'save', player: 'player', map: 'map', fronts: 'fronts'};
+  var readerOn = function () { return !!(HUD.readers && HUD.readers.enabled); };
+  var TOOL_FOR = function (k) {
+    if (k === 'map') return readerOn() ? 'hoi4-provinces.exe（外部进程读内存，每秒一份快照）' : '游戏代理 DLL（控制图扫描，常驻后台）';
+    if (k === 'fronts') return readerOn() ? 'hoi4-fronts.exe（外部进程读引擎前线表，每秒一份快照）' : '游戏代理 DLL（句柄表 + 甲侧首省归属）';
+    var it = CHECK_ITEMS.filter(function (c) { return c.k === k; })[0];
+    return it ? it.tool : '';
+  };
+  // 一行：标记 | 动作 | 进度条 | 已完成/一共 ；小字：工具 ｜ 说明
   function ckRow(o) {
     var pct = o.done ? 100 : Math.max(0, Math.min(100, o.pct || 0));
-    var cnt = o.done ? '✓ 完成' : (o.prog ? (o.prog[0] + ' / ' + o.prog[1]) : (o.pct != null ? Math.round(o.pct) + '%' : '— / —'));
-    return '<li class="ck ' + (o.done ? 'ok' : (o.active ? 'active' : 'pending')) + '" data-k="' + o.k + '">' +
+    var cnt = o.done ? '✓ 完成' : (o.cnt || (o.active ? '进行中' : '待做'));
+    var cls = o.done ? 'ok' : (o.active ? 'active' : 'pending');
+    var head = o.done ? ('完成：' + o.label) : (o.active ? ('正在' + o.label) : (o.label + '（待做）'));
+    var sub = [];
+    if (o.tool) sub.push('工具：' + o.tool);
+    if (o.detail) sub.push(o.detail);
+    if (o.sub && o.sub.length) sub = sub.concat(o.sub);
+    return '<li class="ck ' + cls + '" data-k="' + o.k + '">' +
       '<span class="ck-mark">' + (o.done ? '✓' : (o.active ? '◎' : '○')) + '</span>' +
-      '<span class="ck-name">' + esc(o.label) + '</span>' +
+      '<span class="ck-name">' + esc(head) + '</span>' +
       '<span class="ck-bar"><i style="width:' + pct + '%"></i></span>' +
       '<span class="ck-cnt">' + esc(cnt) + '</span>' +
-      (o.detail || o.sub && o.sub.length ? '<span class="ck-detail">' + esc(o.detail || '') +
-        (o.sub && o.sub.length ? '<br>' + o.sub.map(esc).join('<br>') : '') + '</span>' : '') +
+      (sub.length ? '<span class="ck-detail">' + sub.map(esc).join('<br>') + '</span>' : '') +
       '</li>';
+  }
+  function rstep(rd, key) {
+    var s = ((rd && rd.steps) || []).filter(function (x) { return x.key === key; })[0];
+    return s || {key: key, label: '', done: false, detail: ''};
+  }
+  function progText(s) {
+    if (s.progress && s.progress.length === 2) return s.progress[0] + ' / ' + s.progress[1];
+    return '';
   }
   function renderChecklist(startup, rd) {
     var steps = $('s0-steps');
@@ -1061,22 +1089,51 @@
     startup = startup || S.startup || {};
     var rows = [];
     var aRunning = startup.running && !startup.ready;
-    rows.push(ckRow({k: 'world', label: CHECK_ITEMS[0].label, done: !!S.worldOk,
-      pct: S.worldOk ? 100 : 0, active: !S.worldOk && !aRunning,
-      detail: S.worldOk ? (S.game && S.game.dir ? '' : '') : '先读世界（找到游戏 → 选世界 → 读取）'}));
-    var savePct = startup.ready ? 100 : (startup.percent || 0) / 2;
-    rows.push(ckRow({k: 'save', label: CHECK_ITEMS[1].label, done: !!startup.ready,
-      pct: savePct, active: aRunning, detail: startup.error ? startup.error : (startup.phase || ''),
-      sub: (startup.steps || []).map(function (s) { return (s.ok ? '✓ ' : '✗ ') + s.name + (s.note ? ' ' + s.note : ''); })}));
-    var live = {game: 'p', parse: 's', player: 'pl', map: 'm', fronts: 'f'};
-    var rsteps = (rd && rd.steps) || [];
+    var ssteps = startup.steps || [];
+    var stepByName = function (n) { return ssteps.filter(function (s) { return s.name === n; })[0]; };
+
+    // ① 读世界
+    var w = HUD.world || {};
+    var wActive = !S.worldOk && !aRunning && !!w.running;
+    rows.push(ckRow({k: 'world', label: '读世界', done: !!S.worldOk, active: wActive,
+      pct: S.worldOk ? 100 : (wActive ? Number(w.percent || 0) : 0),
+      cnt: wActive ? (Math.round(Number(w.percent || 0)) + '%') : '',
+      tool: TOOL_FOR('world'),
+      detail: S.worldOk ? '已读：' + ((S.game && S.game.world) || '资料库') : (wActive ? (w.phase || '') : (S.worldOk ? '' : '先读世界（找到游戏 → 选世界 → 读取）'))}));
+
+    // ② 读存档（启动流程的前半段）+ ③ 拉取读内存程序
+    var parse = HUD.parse || {};
+    var saveActive = aRunning;          // 启动流程在跑，读存档这一步就一直在进行（子步骤见小字）
+    rows.push(ckRow({k: 'save', label: '读存档', done: !!startup.ready, active: saveActive,
+      pct: startup.ready ? 100 : (startup.percent || 0) / 2,
+      cnt: startup.ready ? '' : (startup.running ? Math.round(startup.percent || 0) + '%' : ''),
+      tool: TOOL_FOR('save'),
+      detail: startup.error ? startup.error : (parse.running ? (parse.phase || '解析存档') + '（' + Math.round(Number(parse.percent || 0)) + '%）' : (startup.phase || '')),
+      sub: ssteps.filter(function (s) { return s.name !== '拉取读内存程序'; }).map(function (s) {
+        return (s.ok ? '✓ ' : '✗ ') + s.name + (s.note ? '：' + s.note : ''); })}));
+    var rs = stepByName('拉取读内存程序');
+    var rActive = aRunning && /^拉取读内存程序/.test(startup.phase || '');
+    var rCnt = '';
+    var m = /（(\d+)\s*\/\s*(\d+)）/.exec(startup.phase || '');
+    if (rActive && m) rCnt = m[1] + ' / ' + m[2] + ' 个文件';
+    rows.push(ckRow({k: 'reader', label: '拉取并启动读内存程序',
+      done: !!(rs && rs.ok), active: rActive,
+      pct: rs && rs.ok ? 100 : (rActive ? 50 : 0), cnt: rCnt,
+      tool: TOOL_FOR('reader'),
+      detail: rs ? (rs.ok ? rs.note : '✗ ' + rs.note) : (rActive ? (startup.phase || '') : '点「启动游戏」时拉取'),
+      sub: HUD.readers && HUD.readers.enabled ? ['现在：' + readerText(HUD.readers)] : []}));
+
+    // ④–⑧ 连游戏五步（readiness）
     var anyActive = false;
-    CHECK_ITEMS.slice(2).forEach(function (it, i) {
-      var s = rsteps[i] || {label: it.label, done: false, detail: ''};
-      var active = !s.done && startup.ready && !anyActive && (i === 0 || (rsteps[i - 1] && rsteps[i - 1].done));
+    ['game', 'parse', 'player', 'map', 'fronts'].forEach(function (key, i) {
+      var s = rstep(rd, READINESS_KEY[key] || key);
+      var it = CHECK_ITEMS.filter(function (c) { return c.k === key; })[0];
+      var prevKey = i > 0 ? (READINESS_KEY[['game', 'parse', 'player', 'map', 'fronts'][i - 1]] || '') : '';
+      var active = !s.done && startup.ready && !anyActive && (i === 0 || rstep(rd, prevKey).done);
       if (active) anyActive = true;
-      rows.push(ckRow({k: it.k, label: it.label, done: !!s.done, active: active,
-        prog: s.progress || null, detail: s.detail || ''}));
+      var cnt = progText(s) || (s.done ? '' : (active ? '' : ''));
+      rows.push(ckRow({k: key, label: it.label, done: !!s.done, active: active, cnt: cnt,
+        tool: TOOL_FOR(key), detail: s.detail || ''}));
     });
     steps.innerHTML = rows.join('');
   }
@@ -1124,7 +1181,11 @@
     try { var ts = await call('panel_tasks_status', {}); HUD.tasks = ts.summary || null; } catch (e) { HUD.tasks = null; }
     try { HUD.events = await call('panel_events_status', {}); } catch (e) { HUD.events = null; }
     try { HUD.readers = await call('panel_reader_status', {}); } catch (e) { HUD.readers = null; }
+    try { HUD.world = S.worldOk ? null : await call('world_progress', {}); } catch (e) { HUD.world = null; }
+    try { HUD.parse = await call('startup_parse_progress', {}); } catch (e) { HUD.parse = null; }
     renderHud();
+    // 工具名要看 reader 开没开（版图/前线走 exe 还是 DLL），状态到了就把清单重画一遍
+    if (S.startup && (S.startup.running || S.startup.ready)) renderChecklist(S.startup, READY);
   }
   function readerText(r) {
     if (!r || r.error) return '读内存程序：没加载';
@@ -1166,8 +1227,9 @@
   }
 
   var PHASE2_DONE = false;
+  var PHASE2_NAV = false;
   function finishStartPhase2(rd, saveLabel, navigate) {
-    if (PHASE2_DONE) return;
+    // 可以重复调：文字每次都重写（另一条链可能把提示盖成「正在连游戏」），进游戏视图只进一次
     PHASE2_DONE = true;
     $('s0-bar').style.width = '100%';
     $('s0-phase').textContent = '全部就绪 100%';
@@ -1175,7 +1237,8 @@
     $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(saveLabel || '') +
       '。回聊天窗口直接下令，或者在这里看状态。';
     $('s0-go').disabled = false;
-    if (navigate !== false) {
+    if (navigate !== false && !PHASE2_NAV) {
+      PHASE2_NAV = true;
       // 0.15.4：启动完成直接进游戏视图
       go(6);
       loadGameView().catch(function () {});
@@ -1228,7 +1291,7 @@
   async function startUp() {
     if (!S.worldOk) { toast('先把世界读完，再启动——顺序是世界 → 存档 → 启动'); return; }
     if (!S.save) return;
-    PHASE2_DONE = false;
+    PHASE2_DONE = false; PHASE2_NAV = false;
     $('s0-go').disabled = true;                   // 0.16.13：跑的时候启动键是灰的
     $('s0-note').className = 'note';
     $('s0-note').textContent = '开始启动…';
@@ -1356,4 +1419,14 @@
     $('s1-note').className = 'note err';
     $('s1-note').textContent = '读不到插件状态：' + e.message;
   });
+
+  // 0.17.5：给真浏览器验收留的把手（_probe/_p408_checklist_pw.py）——状态和几个渲染函数，
+  // 测试里改 S.startup / 喂 readiness 就能看清单写成什么样；宿主正常使用不受影响
+  try {
+    window.__hoi4Panel = {
+      S: S, applyStart: applyStart, renderChecklist: renderChecklist, loadHud: loadHud,
+      loadReadiness: loadReadiness, HUD: HUD, READY: function () { return READY; },
+      setPhase2Done: function (v) { PHASE2_DONE = !!v; }
+    };
+  } catch (e) { /* 拿不到就算了 */ }
 })();
