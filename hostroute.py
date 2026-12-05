@@ -41,6 +41,7 @@ game/{type}/speak       把这条 line 交给宿主 TTS
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -94,18 +95,37 @@ class HostRoute:
         """宿主 0.9.1 起 POST 要带 CSRF 令牌（Origin + X-CSRF-Token），否则 403。
 
         12-05 真机：战况简报连续 7 次「模型没生成判断」，全是 csrf_validation_failed。
-        令牌向 /security/csrf-token 要一次，缓存着用；403 时作废重拿一次。
+        12-06 真机：语音回合也是 403——昨晚那版向 ``/security/csrf-token`` 要令牌是错的，
+        那个路由只在**插件服务器**（48916）上有，主服务器（48911，游戏路由所在）没有，
+        于是令牌永远拿不到、请求裸发、照样 403。读宿主源码（config/network.py +
+        main_routers/system_router/_shared.py）：主服务器的令牌 = 环境变量
+        ``NEKO_AUTOSTART_CSRF_TOKEN``，没有就是 ``NEKO_INSTANCE_ID``，再没有就是 ``/health``
+        里的 ``instance_id``。按这个顺序取，缓存着用；403 时作废重拿一次。
         """
         if self._csrf_token and time.time() - self._csrf_at < 600.0:
             return self._csrf_token
-        base = nekohost.base_url()
-        if not base:
-            return ""
-        req = urllib.request.Request(base + "/security/csrf-token",
-                                     headers={"Origin": base})
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            got = json.loads(resp.read().decode("utf-8", "replace"))
-        tok = str(got.get("token") or got.get("csrf_token") or "")
+        tok = str(os.environ.get("NEKO_AUTOSTART_CSRF_TOKEN") or "").strip()
+        if not tok:
+            tok = str(os.environ.get("NEKO_INSTANCE_ID") or "").strip()
+        if not tok:
+            base = nekohost.base_url()
+            if base:
+                try:
+                    req = urllib.request.Request(base + "/health", headers={"Origin": base})
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        got = json.loads(resp.read().decode("utf-8", "replace"))
+                    tok = str(got.get("instance_id") or got.get("instanceId") or "").strip()
+                except Exception:  # noqa: BLE001 /health 也没有就退回插件服务器的令牌
+                    tok = ""
+                if not tok:
+                    try:
+                        req = urllib.request.Request(base + "/security/csrf-token",
+                                                     headers={"Origin": base})
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            got = json.loads(resp.read().decode("utf-8", "replace"))
+                        tok = str(got.get("token") or got.get("csrf_token") or "").strip()
+                    except Exception:  # noqa: BLE001
+                        tok = ""
         if tok:
             self._csrf_token = tok
             self._csrf_at = time.time()
