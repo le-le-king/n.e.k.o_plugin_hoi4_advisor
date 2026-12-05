@@ -1097,8 +1097,10 @@ button.small { padding: 4px 10px; font-size: 12px; }
     var badge = $('ready-badge');
     if (badge) { badge.textContent = txt; badge.className = 'ready-badge ' + (ok ? 'ok' : 'off'); }
     // 0.16.14：标题旁的版本号读真实插件版本（readiness 回传），不再是模板里写死的旧号
+    // （12-06 真机：这里误写成 rd，renderReady 每次都抛 ReferenceError，被 try 吞掉——
+    //   进度条/徽标/连游戏全不更新；页面加载时顶层一调还把整段脚本截断，boot() 根本没跑）
     var bt = $('build-tag');
-    if (bt && rd && rd.version) bt.textContent = 'v' + rd.version;
+    if (bt && r && r.version) bt.textContent = 'v' + r.version;
     var fill = $('ready-fill'), bar = $('ready-bar');
     if (fill) fill.style.width = pct + '%';
     if (bar) bar.title = READY.summary || '';
