@@ -382,7 +382,7 @@ class LiveGame:
         self._allow_unknown_build = allow_unknown_build
         self._assets = Path(__file__).resolve().parent / "assets"
         # 0.17.1 reader 版：重活交给外部 hoi4-reader 的快照（reader_mode 开着才用）
-        self.reader = reader_mod.ReaderSource(self._data_dir, log=self._log)
+        self.reader = reader_mod.shared(self._data_dir, log=self._log)
         self._sym = json.loads((self._assets / "live_symbols.json").read_text(encoding="utf8"))
         self._adj: dict[int, list[int]] | None = None
         self._adj_wid = ""          # 缓存的是哪个世界的邻接，换世界要重读

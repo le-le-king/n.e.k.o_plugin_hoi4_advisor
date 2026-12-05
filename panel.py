@@ -1026,8 +1026,8 @@ def readers_ready(progress=None) -> tuple[str, bool]:
     if not cfg.get("reader_mode", True):
         return "reader_mode 关着：读内存走 DLL", True
     data_dir = config.data_dir()
-    src = _rd.ReaderSource(data_dir, log=lambda m: logs.write(data_dir, m),
-                           get_cfg=config.load_config, plugin_dir=config.plugin_dir())
+    src = _rd.shared(data_dir, log=lambda m: logs.write(data_dir, m),
+                    get_cfg=config.load_config, plugin_dir=config.plugin_dir())
     try:
         got = _rf.ensure_readers(src.bindir(), release=str(cfg.get("reader_release") or "v0.1.0"),
                                  progress=progress)

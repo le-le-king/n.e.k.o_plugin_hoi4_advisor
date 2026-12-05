@@ -465,8 +465,16 @@
     }
   }
   async function loadReadiness() {
-    try { renderReady(await call('readiness', {})); }
-    catch (e) { /* 轮询失败静默，下一轮再试 */ }
+    try {
+      var rd = await call('readiness', {});
+      renderReady(rd);
+      // 0.17.4：第二阶段不只靠 pollStart 那一条线。插件重载、快照失败都会把 pollStart 卡死，
+      // 表现是总进度条停在 50%「存档接上，接着连游戏」——这里每 2 秒的轮询也推进度条。
+      if (S.startup && S.startup.ready && !S.startup.running && !PHASE2_DONE) {
+        renderStartPhase2(rd);
+        if (rd.ready) finishStartPhase2(rd, S.startup.save_label, false);
+      }
+    } catch (e) { /* 轮询失败静默，下一轮再试 */ }
   }
 
   function bind() {
@@ -1144,6 +1152,23 @@
     return last;
   }
 
+  var PHASE2_DONE = false;
+  function finishStartPhase2(rd, saveLabel, navigate) {
+    if (PHASE2_DONE) return;
+    PHASE2_DONE = true;
+    $('s0-bar').style.width = '100%';
+    $('s0-phase').textContent = '全部就绪 100%';
+    $('s0-note').className = 'note ok';
+    $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(saveLabel || '') +
+      '。回聊天窗口直接下令，或者在这里看状态。';
+    $('s0-go').disabled = false;
+    if (navigate !== false) {
+      // 0.15.4：启动完成直接进游戏视图
+      go(6);
+      loadGameView().catch(function () {});
+    }
+  }
+
   async function pollStart() {
     for (var i = 0; i < 600; i++) {          // 最长约 5 分钟
       await sleep(500);
@@ -1154,8 +1179,8 @@
         if (p.error) { $('s0-go').disabled = false; return; }
         if (p.ready) {
           S.ready = true;
-          // 接上之后把资料库状态也刷一遍，再放她去用
-          await loadSnapshot(undefined, true);
+          // 接上之后把资料库状态也刷一遍，再放她去用（刷不动也不拦后面的连游戏）
+          try { await loadSnapshot(undefined, true); } catch (e) { /* 资料库状态稍后再刷 */ }
           // 0.16.12：读存档只算一半——同一条进度条继续跑「连游戏」五步，
           // 全绿才说可以用了。游戏没开就停在第一步等（最多 10 分钟）。
           $('s0-note').className = 'note';
@@ -1163,21 +1188,18 @@
           var rd = await pollReadinessPhase(10 * 60 * 1000);
           $('s0-go').disabled = false;          // 跑完（或等超时）才允许再点
           if (rd && rd.ready) {
-            $('s0-bar').style.width = '100%';
-            $('s0-phase').textContent = '全部就绪 100%';
-            $('s0-note').className = 'note ok';
-            $('s0-note').innerHTML = '<b>现在可以用了。</b> ' + esc(p.save_label || '') +
-              '。回聊天窗口直接下令，或者在这里看状态。';
-            // 0.15.4：启动完成直接进游戏视图
-            go(6);
-            loadGameView().catch(function () {});
+            finishStartPhase2(rd, p.save_label, true);
           } else if (rd) {
-            $('s0-note').className = 'note';
-            $('s0-note').textContent = (rd.summary || '连游戏还没完成') +
-              '。开好游戏后这里会自动接着跑；猫娘现在调工具会被告知「还在加载」。';
+            if (!PHASE2_DONE) {
+              $('s0-note').className = 'note';
+              $('s0-note').textContent = (rd.summary || '连游戏还没完成') +
+                '。开好游戏后这里会自动接着跑；猫娘现在调工具会被告知「还在加载」。';
+            }
           } else {
-            $('s0-note').className = 'note err';
-            $('s0-note').textContent = '连游戏状态读不到，刷新面板再试。';
+            if (!PHASE2_DONE) {
+              $('s0-note').className = 'note err';
+              $('s0-note').textContent = '连游戏状态读不到，刷新面板再试。';
+            }
           }
           return;
         }
@@ -1193,6 +1215,7 @@
   async function startUp() {
     if (!S.worldOk) { toast('先把世界读完，再启动——顺序是世界 → 存档 → 启动'); return; }
     if (!S.save) return;
+    PHASE2_DONE = false;
     $('s0-go').disabled = true;                   // 0.16.13：跑的时候启动键是灰的
     $('s0-note').className = 'note';
     $('s0-note').textContent = '开始启动…';

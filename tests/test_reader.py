@@ -72,6 +72,25 @@ def test_fronts_and_units(src):
     assert s.units_by_prov_addresses(max_age=60) == {10: {5120: 2}, 11: {5120: 1}, 12: {5376: 1}}
 
 
+def test_shared_singleton_and_pid_adoption(tmp_path):
+    _R, s = src
+    R = _R
+    s2 = R.shared(tmp_path, get_cfg=lambda: {"reader_mode": True})
+    assert s2 is s or s2.outdir == s.outdir          # 同一数据目录只有一个实例
+    # pid 文件指向一个活着的进程（自己）→ 认领，不再拉（bindir 里根本没有 exe，拉会失败）
+    import os
+    for role in R.ROLES:
+        (s.outdir / f"{role}.pid").write_text(str(os.getpid()), encoding="ascii")
+    assert R._pid_alive(os.getpid())
+    alive = s.ensure_running(force=True)
+    assert all(alive.values()), alive
+    assert s.procs == {}                                # 没有多拉
+    s.adopted.clear()                                   # 别让 stop() 去结束测试进程自己
+    for role in R.ROLES:
+        (s.outdir / f"{role}.pid").unlink()
+    assert not R._pid_alive(0) and not R._pid_alive(99999999)
+
+
 def test_stale_or_not_ok_returns_none(src):
     _R, s = src
     assert s.control_map(max_age=0.0) is None            # 过期

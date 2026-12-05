@@ -20,6 +20,47 @@ import time
 from pathlib import Path
 
 ROLES = ("provinces", "fronts", "units")
+_SHARED: dict[str, "ReaderSource"] = {}
+
+
+def _pid_alive(pid: int) -> bool:
+    """Windows：这个 pid 还活着吗（OpenProcess + GetExitCodeProcess）。"""
+    if not pid or pid <= 0:
+        return False
+    try:
+        import ctypes  # noqa: PLC0415
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, int(pid))       # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return False
+            return code.value == 259                        # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001 非 Windows / 没权限：当不活着
+        return False
+
+
+def shared(data_dir, log=None, get_cfg=None, plugin_dir=None) -> "ReaderSource":
+    """同一个数据目录只该有一个 ReaderSource（12-06 真机：插件里三处各建一个，拉起 12 个 exe）。
+
+    谁先建就沿用；后来者给的 get_cfg / plugin_dir 更具体就补上。"""
+    key = str(Path(data_dir))
+    s = _SHARED.get(key)
+    if s is None:
+        s = ReaderSource(data_dir, log=log, get_cfg=get_cfg, plugin_dir=plugin_dir)
+        _SHARED[key] = s
+        return s
+    if get_cfg is not None:
+        s._get_cfg = get_cfg
+    if plugin_dir is not None:
+        s._plugin_dir = Path(plugin_dir)
+    return s
 
 
 class ReaderSource:
@@ -30,6 +71,7 @@ class ReaderSource:
         self._plugin_dir = plugin_dir
         self.outdir = self._data_dir / "reader"
         self.procs: dict[str, subprocess.Popen] = {}
+        self.adopted: dict[str, int] = {}        # 上一次插件生命周期留下的 pid（认领，不再拉一个）
         self._lock = threading.Lock()
         self._last_start = 0.0
         self.enabled_cached = False
@@ -65,30 +107,58 @@ class ReaderSource:
 
     # ── 拉起 / 停掉 ──────────────────────────────
 
+    def _pidfile(self, role: str) -> Path:
+        return self.outdir / f"{role}.pid"
+
+    def _running_pid(self, role: str) -> int:
+        """这个角色现在有没有活的进程：自己拉的、或上次留下的（pid 文件）。"""
+        p = self.procs.get(role)
+        if p is not None and p.poll() is None:
+            return int(p.pid)
+        pid = self.adopted.get(role) or 0
+        if pid and _pid_alive(pid):
+            return pid
+        try:
+            raw = int(self._pidfile(role).read_text(encoding="ascii").strip() or 0)
+        except (OSError, ValueError):
+            raw = 0
+        if raw and _pid_alive(raw):
+            self.adopted[role] = raw
+            return raw
+        return 0
+
     def ensure_running(self, force: bool = False) -> dict:
-        """三个 exe 没在跑就拉起来（不弹窗；游戏没开它们自己空转）。60 秒内不重复拉。"""
+        """三个 exe 没在跑就拉起来（不弹窗；游戏没开它们自己空转）。60 秒内不重复拉。
+
+        已在跑的（自己拉的 / 上次插件留下的）一律认领，不再多拉一份。
+        """
         if not self.enabled():
             return {}
         now = time.time()
         with self._lock:
-            if not force and now - self._last_start < 60.0:
-                return self.alive()
-            self._last_start = now
-            bindir = self.bindir()
-            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             for role in ROLES:
-                p = self.procs.get(role)
-                if p is not None and p.poll() is None:
+                if self._running_pid(role):
                     continue
+                if not force and now - self._last_start < 60.0:
+                    continue
+                self._last_start = now
+                bindir = self.bindir()
+                flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
                 exe = bindir / f"hoi4-{role}.exe"
                 if not exe.is_file():
-                    self._log(f"reader 版：找不到 {exe}（三个 exe 放到 {self.bindir()} 或数据目录 reader_bin/）")
+                    self._log(f"reader 版：找不到 {exe}（三个 exe 放到 {bindir}）")
                     continue
                 try:
                     self.outdir.mkdir(parents=True, exist_ok=True)
-                    self.procs[role] = subprocess.Popen(
+                    p = subprocess.Popen(
                         [str(exe), "--out", str(self.outdir), "--interval", "1000", "--quiet"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+                    self.procs[role] = p
+                    self.adopted.pop(role, None)
+                    try:
+                        self._pidfile(role).write_text(str(p.pid), encoding="ascii")
+                    except OSError:
+                        pass
                 except Exception as exc:  # noqa: BLE001
                     self._log(f"reader 版：拉起 hoi4-{role}.exe 失败：{type(exc).__name__}: {exc}")
             return self.alive()
@@ -104,9 +174,28 @@ class ReaderSource:
                 except subprocess.TimeoutExpired:
                     p.kill()
             self.procs.clear()
+            # 认领来的（上次留下的）也一并结束，别越积越多
+            for role, pid in list(self.adopted.items()):
+                if _pid_alive(pid):
+                    try:
+                        import ctypes  # noqa: PLC0415
+
+                        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                        k32.OpenProcess.restype = ctypes.c_void_p
+                        h = k32.OpenProcess(0x0001, False, int(pid))   # PROCESS_TERMINATE
+                        if h:
+                            k32.TerminateProcess(ctypes.c_void_p(h), 1)
+                            k32.CloseHandle(ctypes.c_void_p(h))
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.adopted.pop(role, None)
+                try:
+                    self._pidfile(role).unlink()
+                except OSError:
+                    pass
 
     def alive(self) -> dict[str, bool]:
-        return {r: (r in self.procs and self.procs[r].poll() is None) for r in ROLES}
+        return {r: bool(self._running_pid(r)) for r in ROLES}
 
     # ── 快照 ────────────────────────────────────
 
