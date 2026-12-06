@@ -51,6 +51,7 @@ from . import asr as asr_mod
 from . import battleplan as battleplan_mod
 from . import cache as cache_mod
 from . import command as command_mod
+from . import enemyfront as enemyfront_mod
 from . import events as events_mod
 from . import focustree as focustree_mod
 from . import frontwatch as frontwatch_mod
@@ -252,6 +253,7 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         self._front_context: dict = {}
         # 0.17.0：她的任务清单 + 游戏里的命令窗/任务窗（叫她继续进攻也在这里）
         self._hub: taskhub_mod.TaskHub | None = None
+        self._enemy_watch: enemyfront_mod.FrontWatcher | None = None
         # 0.17.2：读事件弹窗（截屏 + OCR）
         self._events: events_mod.EventWatcher | None = None
         # 0.9.20：开局总览改成静默留档（不生成、不播报），失败计数没意义了。
@@ -588,6 +590,167 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         from . import voicebrain
         return voicebrain.build_messages(text, self._voice_context())
 
+    # ── 0.17.8 敌情图 ──────────────────────────────
+
+    def _enemy_front_compute(self) -> dict | None:
+        """算一张敌情图（enemyfront.enemy_front）。分布表按国名；拿不到就返回 None（宁可不报也不猜）。"""
+        live = self._live()
+        try:
+            cm = live.control_map(peek_only=True, max_stale=900.0) or {}
+            if not cm.get("ok"):
+                return None
+            ctrl = {int(k): int(v) for k, v in (cm.get("prov_ctrl") or {}).items() if v}
+            names = {int(k): str(v) for k, v in (cm.get("names") or {}).items()}
+            hint = self._player_hint() or {}
+            ours_name = str(hint.get("name") or hint.get("tag") or "").strip()
+            friend = {str(x) for x in (live._friendly_names() or ()) if x}
+            if ours_name:
+                friend.add(ours_name)
+            rd = getattr(live, "reader", None)
+            if rd is not None and rd.enabled():
+                ubp = rd.units_by_prov(max_age=60.0) or {}
+                cn = rd.country_names() or {}
+                dist = {int(p): {str(cn.get(str(c), cn.get(int(c), f"国{c}"))): int(n)
+                                 for c, n in (slot or {}).items()}
+                        for p, slot in ubp.items()}
+            else:
+                _age, d = live.peek_dist(max_age=300)
+                d = d or {}
+                a2s = {int(r["addr"]): str(r["short"]) for r in (live.peek_named(max_age=900) or [])
+                       if r.get("addr") and r.get("short")}
+                dist = {int(p): {a2s.get(int(a), f"国@{int(a):#x}"): int(n) for a, n in (slot or {}).items()}
+                        for p, slot in d.items()}
+            if not dist:
+                return None
+            ours: set[int] = set()
+            for p, slot in dist.items():
+                for k in slot:
+                    if ours_name and (k == ours_name or k in ours_name or ours_name in k):
+                        ours.add(int(p))
+            for p in ours:
+                c = ctrl.get(p)
+                if c is not None and names.get(c):
+                    friend.add(names[c])          # 附属国领土上的我方部队：那省算友邦
+            adj = live.adjacency() or {}
+            pic = enemyfront_mod.enemy_front(dist, ctrl, names, friend, adj, ours)
+            enemyfront_mod.label_sections(pic, namer=self._place_namer())
+            return pic
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"敌情图算不出来：{type(exc).__name__}: {exc}")
+            return None
+
+    def _our_troops_in(self, provs: list[int]) -> int:
+        """我方（玩家国）在这几个省里现在一共几个师——reader 快照优先，DLL 分布表兜底。"""
+        if not provs:
+            return 0
+        live = self._live()
+        try:
+            hint = self._player_hint() or {}
+            ours_name = str(hint.get("name") or hint.get("tag") or "")
+            rd = getattr(live, "reader", None)
+            total = 0
+            if rd is not None and rd.enabled():
+                ubp = rd.units_by_prov(max_age=60.0) or {}
+                cn = rd.country_names() or {}
+                ours_ids = {int(c) for c, n in cn.items()
+                            if ours_name and (str(n) == ours_name or str(n) in ours_name or ours_name in str(n))}
+                for p in provs:
+                    slot = ubp.get(int(p)) or {}
+                    total += sum(int(n) for c, n in slot.items() if int(c) in ours_ids)
+                return total
+            addr = live.country_addr(ours_name) if hasattr(live, "country_addr") else 0
+            _age, d = live.peek_dist(max_age=300)
+            for p in provs:
+                total += int(((d or {}).get(int(p)) or {}).get(int(addr or 0), 0) or 0)
+            return total
+        except Exception:  # noqa: BLE001 算不出就不带这句
+            return 0
+
+    def _enemy_front_summary(self, pic: dict | None) -> str:
+        if not pic:
+            return "敌情图：算不出来（游戏没开或分布表还在扫）"
+        secs = pic.get("sections") or []
+        if not secs:
+            return "敌情图：没有接壤的敌省"
+        return (f"敌情图：{len(secs)} 段，敌 {pic.get('enemy_total', 0)} 师 / 我 {pic.get('facing_total', 0)} 师，"
+                f"敌二线 {pic.get('second_line', 0)}、预备 {pic.get('reserve_total', 0)}")
+
+    def _enemy_front_text(self, pic: dict | None, section: str = "") -> str:
+        if not pic:
+            return self._enemy_front_summary(pic)
+        out = [self._enemy_front_summary(pic)]
+        for s in pic.get("sections") or []:
+            if section and section not in s.get("name", "") and section not in (s.get("countries") or []):
+                continue
+            out.append(f"■ {s['name']}：敌 {s['enemy_total']} 师 / 对面我方 {s['facing_total']} 师"
+                       f" / 敌二线 {s.get('second_line', 0)} / 预备 {s.get('reserve_total', 0)}")
+            for r in s["rows"][:8]:
+                out.append(f"   · {r.get('name') or ('省' + str(r['prov']))}（{r['country']}）敌 {r['enemy']} 师，对面我 {r['facing']} 师")
+            if len(s["rows"]) > 8:
+                out.append(f"   … 还有 {len(s['rows']) - 8} 格")
+        return "\n".join(out)
+
+    def _ensure_enemy_watch(self) -> enemyfront_mod.FrontWatcher | None:
+        """敌情监控：每 5 秒比对一次，变了进命令窗/任务窗，变化够大才叫她。"""
+        if self._enemy_watch is not None:
+            return self._enemy_watch
+        cfg = self._cfg or config.load_config()
+        self._cfg = cfg
+        if not cfg.get("enemy_watch", True) or self._hub is None:
+            return None
+        hub = self._hub
+        data_dir = config.data_dir()
+        w = enemyfront_mod.FrontWatcher(
+            compute=self._enemy_front_compute,
+            on_change=lambda pic, d, line: hub.enemy_changed(line),
+            on_alert=lambda pic, d, line: self._enemy_alert(pic, d, line),
+            log=lambda m: logs.write(data_dir, m),
+            interval=float(cfg.get("enemy_watch_interval", 5) or 5),
+            threshold=int(cfg.get("enemy_alert_divs", 3) or 0))
+        w.start()
+        self._enemy_watch = w
+        logs.write(data_dir, f"敌情图监控已启动（每 {w._interval:.0f} 秒比对一次，"
+                             f"某国净变化 ≥ {w._threshold} 师或新接壤才叫她）")
+        return w
+
+    def _enemy_alert(self, pic: dict, d: dict, line: str) -> None:
+        """敌情变化够大：走她的模型说一句 + 拟令（和「叫她」同一条路）。"""
+        from . import voicebrain
+        route = self._ensure_route()
+        was_active = bool(route.status().get("route_active"))
+        if not route.start():
+            return
+        text = f"【参谋部通报·不是玩家】{line}。当前：{self._enemy_front_summary(pic)}。"
+        reply, cmd = "", ""
+        try:
+            got = route.author_chat(voicebrain.build_messages(
+                text, self._voice_context(), kind="enemy"), event={"type": "enemy", "text": line})
+            cmd = voicebrain.extract_command(got.get("control"), got.get("line"))
+            reply = voicebrain.clean_line(got.get("line"), cmd)
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"敌情叫她失败：{type(exc).__name__}: {exc}")
+        finally:
+            if not was_active:
+                try:
+                    route.end()
+                except Exception:  # noqa: BLE001
+                    pass
+        hub = self._hub
+        if reply:
+            if hub is not None:
+                hub.chat.add_line("her", reply)
+            try:
+                route.speak(reply)
+            except Exception:  # noqa: BLE001
+                pass
+        if cmd:
+            try:
+                res = self._voice_order(cmd)
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "say": f"{type(exc).__name__}: {exc}"}
+            if hub is not None:
+                hub.chat.add_line("task", f"她接着下令：{cmd} → {(res or {}).get('say', '')}")
+
     def _nudge_brain(self, text: str) -> list[dict]:
         from . import voicebrain
         return voicebrain.build_messages(text, self._voice_context(), nudge=True)
@@ -754,6 +917,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         hub.start()
         self._hub = hub
         logs.write(data_dir, "命令窗/任务窗已启动（F11 锁定穿过鼠标，F9 开关任务窗；任务完成会叫她）")
+        try:
+            self._ensure_enemy_watch()
+        except Exception as exc:  # noqa: BLE001 敌情监控起不来不影响别的
+            logs.write(data_dir, f"敌情图监控没起来：{type(exc).__name__}: {exc}")
         return hub
 
     def _hub_register(self, kind: str, title: str, targets=None, meta: dict | None = None,
@@ -2776,7 +2943,20 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 # target 填国名 = 编排层：自动识别我方与该国的全部前线，
                 # 各集团军按师位置就近分配（0.15 编排层 v1）。
                 from . import frontdraw as _fd
-
+                # 0.17.8：画前线先加载敌情图——任务窗显示「画前线 · 加载敌情图」这一步，
+                # 回话带每段敌/我兵力，她铺线时手里有敌情
+                enemy_note = ""
+                hub0 = self._hub
+                if hub0 is not None:
+                    hub0.begin_step("画前线 · 加载敌情图")
+                pic0 = await asyncio.to_thread(self._enemy_front_compute)
+                if hub0 is not None:
+                    hub0.finish_step("画前线 · 加载敌情图",
+                                     "敌情图就位" if pic0 else "算不出来，先画")
+                if pic0 and pic0.get("sections"):
+                    enemy_note = "敌情：" + "；".join(
+                        f"{s['name']} 敌{s['enemy_total']}/我{s['facing_total']}"
+                        for s in pic0["sections"][:4]) + "。"
                 if (target or "").strip():
                     def _edeploy():
                         ed = _fd.EngineDraw(live)
@@ -2806,9 +2986,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                           if unmatched else "")
                     return {"ok": True,
                             "say": (f"编排完成：{r['drawn']} 条前线已画，"
-                                    "师已分配。"),
+                                    "师已分配。" + (" " + enemy_note if enemy_note else "")),
                             "display": (f"自动编排完成（目标 {target.strip()}）："
-                                        f"{det}{un}。引擎正在分配部队。"),
+                                        f"{det}{un}。引擎正在分配部队。"
+                                        + ("\n" + enemy_note if enemy_note else "")),
                             "hint": ("原样转发。每条前线一个集团军，"
                                      "按师位置就近分配。"),
                             "meta": r}
@@ -3031,6 +3212,27 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 left_over = int(res.get("left_over") or 0)
                 if left_over:
                     head += f"\n这一句先压了 {len(rows)} 格，接触线上还有 {left_over} 格下一句令接着推。"
+                # 0.17.8 断后路提示：只提示不拦——要稳先「守住 X」，要穿插就打，由她/用户定
+                def _pn(p) -> str:
+                    try:
+                        return label(int(p))
+                    except Exception:  # noqa: BLE001
+                        return f"省{p}"
+                expo = res.get("exposure") or {}
+                cut_lines = []
+                for c0 in expo.get("cut_off") or []:
+                    cor = "、".join(_pn(p) for p in c0.get("corridor") or [])
+                    via = "、".join(_pn(p) for p in c0.get("via") or [])
+                    cut_lines.append(f"从 {_pn(c0['dst'])} 进去后路会被断：后路靠 {cor}，它打下后会空"
+                                     + (f"，挨着 {via} 的敌人" if via else ""))
+                exp0 = [p for p in (expo.get("exposed_origins") or []) if p not in
+                        {x for c0 in expo.get("cut_off") or [] for x in c0.get("corridor") or []}]
+                if cut_lines:
+                    head += ("\n⚠ " + "；".join(cut_lines) + "。要稳就先「守住 "
+                             + _pn(expo["cut_off"][0]["corridor"][0]) + "」再打；要穿插就打，你定。")
+                elif exp0:
+                    head += ("\n（打下后会空、旁边有敌人能进来的省：" + "、".join(_pn(p) for p in exp0[:6])
+                             + "；师进去后另有路回家，只是这块地可能丢。）")
                 # 打的是不是敌国地盘：不是我们的，引擎收令但要宣战才真进去。
                 # 国名优先用"那一格里站着谁"（`who` 是按地址读出来的真名），
                 # `dst_owner` 在名字表冷的时候只有「国家#10」这种序号。
@@ -3061,6 +3263,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                        + (f"，另有 {n_depth} 个师从纵深开进" if n_depth else "")
                        + (f"；前线附近还有 {unclaimed} 个师没接管" if unclaimed else "")
                        + "。")
+                if cut_lines:
+                    say += cut_lines[0].split("：", 1)[-1].replace("它打下后会空", "会空") + "，要稳先守住它。"
                 if foreign:
                     say += (f"那几格还是 {'、'.join(sorted(names))} 的，"
                             f"没宣战的话他们只会开到边境。")
@@ -6442,6 +6646,53 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             return None
         return {"kind": got.get("kind"), "args": got.get("args")}
 
+    @llm_tool(
+        name="hoi4_enemy_front",
+        description=(
+            "**敌情图**：按前线段列敌军部署——每段「敌 X 师 / 对面我方 Y 师 / 敌二线 / 敌预备队」，"
+            "段内逐格「敌几师、对面我几师」（敌省名、国名）。section 填段名或国名只看一段，留空看全线。"
+            "用户问「敌人有多少兵」「哪段好打」「敌人预备队在哪」「敌情」时调用；"
+            "画前线/进攻前想知道当面敌情也调它。数据来自实时分布表，每 5 秒刷新。**只读。**"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "section": {"type": "string", "description": "段名（如「波兰·克拉科夫段」）或国名；留空 = 全线"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_enemy_front(self, section: str = ""):
+        sec = _s(section).strip()
+        pic = None
+        w = self._enemy_watch
+        if w is not None and w.last and time.time() - float(w.last.get("at") or 0) < 15.0:
+            pic = w.last
+        else:
+            pic = await asyncio.to_thread(self._enemy_front_compute)
+        if not pic:
+            return {"ok": False, "display": self._enemy_front_summary(None),
+                    "hint": "过十几秒再调；游戏没开就没有敌情。"}
+        return {"ok": True, "display": self._enemy_front_text(pic, sec),
+                "meta": {"sections": [{k: v for k, v in s.items() if k != "rows"} for s in pic.get("sections") or []],
+                         "enemy_total": pic.get("enemy_total", 0), "facing_total": pic.get("facing_total", 0),
+                         "second_line": pic.get("second_line", 0), "reserve_total": pic.get("reserve_total", 0)},
+                "hint": ("原样转发。想打哪段用 hoi4_take_command；纵深/预备队多说明敌人有后手，"
+                         "提醒用户注意后路。")}
+
+    @plugin_entry(
+        id="panel_enemy_status",
+        name="敌情图状态",
+        description="给面板用：敌情图监控在不在跑、几段、敌我兵力、最近一条变化。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_enemy_status(self, **_):
+        w = self._enemy_watch
+        st = w.status() if w is not None else {"alive": False}
+        st["ok"] = True
+        st["summary"] = self._enemy_front_summary(w.last if w is not None else None)
+        return Ok(st)
+
     @plugin_entry(
         id="panel_events_status",
         name="读事件状态",
@@ -6487,17 +6738,36 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         hub = self._hub
         if hub is None:
             return {"ok": False, "display": "任务清单没开。", "hint": "原样转发。"}
-        rows = hub.tasks.rows(10, status=(status.strip().lower() or None))
+        st = status.strip().lower()
+        # 0.17.8（用户定的）：默认只列**未完成**的命令，带已打时长和已拿下/还剩的省；要看完成的传 done
+        rows = [r for r in hub.tasks.rows(30, status=(st or "running")) if r.get("kind") != "step"]
         s = hub.tasks.summary()
         if not rows:
-            return {"ok": True, "display": "任务清单是空的：还没有下过会动部队的命令。",
+            return {"ok": True,
+                    "display": ("没有未完成的命令。" if not st else "这一类没有任务。"),
                     "hint": "原样转发。"}
-        lines = [f"执行中 {s['running']} · 完成 {s['done']}" + (f" · 失败 {s['failed']}" if s["failed"] else "")]
+        namer = self._place_namer()
+
+        def pn(p) -> str:
+            try:
+                return namer(int(p)) if str(p).lstrip("-").isdigit() else str(p)
+            except Exception:  # noqa: BLE001
+                return f"省{p}"
+        oldest = max(int(r.get("elapsed") or 0) for r in rows) if rows else 0
+        lines = [f"未完成 {s['running']} 条" + (f"，最早的一条已 {oldest // 60} 分钟" if oldest >= 60 else "")
+                 + "（没打下来的不催，想查就调这个）"]
         for r in rows:
             mark = {"running": "▶", "done": "✓", "failed": "✗", "stopped": "■"}.get(r["status"], "·")
             prog = f" {r['progress']}/{r['total']}" if r["total"] > 1 else ""
-            note = f"（{r['note']}）" if r.get("note") else ""
-            lines.append(f"{mark} {r['kind_cn']} {r['title']}{prog}{note} · {r['elapsed']} 秒前")
+            mins = int(r.get("elapsed") or 0) // 60
+            dur = f" · 已 {mins} 分钟" if mins >= 1 else f" · 已 {int(r.get('elapsed') or 0)} 秒"
+            meta = r.get("meta") or {}
+            got = "、".join(pn(p) for p in (meta.get("done_set") or [])[:6])
+            left = "、".join(pn(p) for p in (meta.get("left_set") or [])[:6])
+            detail = (f"（已拿下 {got}" if got else "") + (f"；还剩 {left}" if left else "") + \
+                ("）" if (got or left) else "")
+            note = f"（{r['note']}）" if r.get("note") and not (got or left) else ""
+            lines.append(f"{mark} {r['kind_cn']} {r['title']}{prog}{dur}{detail}{note}")
         return {"ok": True, "display": "\n".join(lines),
                 "hint": "原样转发。完成 ≠ 下一步已定，下一步由你判断。",
                 "meta": {"rows": rows, "summary": s}}

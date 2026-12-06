@@ -53,13 +53,39 @@ NUDGE_SYSTEM = (
 )
 
 
+ENEMY_SYSTEM = (
+    "你是《钢铁雄心4》玩家身边参谋部里负责传令的副官。前线敌军的部署刚发生了变化，参谋部把变化报给你。"
+    "请先说一句话告诉玩家变化在哪、意味着什么（不超过 50 字，不要客套），"
+    "然后决定要不要动：能下的令只有这些（括号里是实际会发生的事）：\n{orders}\n"
+    "最后一行只输出一个 JSON 对象：要动就 {{\"command\": \"标准命令句\"}}，只提醒不动就 {{{{}}}}。\n"
+)
+
+
+ENEMY_SYSTEM = (
+    "你是《钢铁雄心4》玩家身边参谋部里负责传令的副官。前线敌军的部署刚发生了变化，参谋部把变化报给你。"
+    "请先说一句话告诉玩家变化在哪、意味着什么（不超过 50 字，不要客套），"
+    "然后决定要不要动：能下的令只有这些（括号里是实际会发生的事）：\n{orders}\n"
+    "最后一行只输出一个 JSON 对象：要动就 {{\"command\": \"标准命令句\"}}，只提醒不动就 {{{{}}}}。\n"
+)
+
+
+ENEMY_SYSTEM = (
+    "你是《钢铁雄心4》玩家身边参谋部里负责传令的副官。前线敌军的部署刚发生了变化，参谋部把变化报给你。"
+    "请先说一句话告诉玩家变化在哪、意味着什么（不超过 50 字，不要客套），"
+    "然后决定要不要动：能下的令只有这些（括号里是实际会发生的事）：\n{orders}\n"
+    "最后一行只输出一个 JSON 对象：要动就 {{\"command\": \"标准命令句\"}}，只提醒不动就 {{{{}}}}。\n"
+)
+
+
 def format_orders() -> str:
     return "\n".join(f"- {a}（{b}）" for a, b in ORDER_PHRASES)
 
 
-def build_messages(text: str, context: str = "", *, nudge: bool = False) -> list[dict[str, str]]:
-    """author-managed prompt 的 messages：system（身份 + 军情 + 句式）+ user（听到的原话 / 通报）。"""
-    tpl = NUDGE_SYSTEM if nudge else SYSTEM_TEMPLATE
+def build_messages(text: str, context: str = "", *, nudge: bool = False,
+                   kind: str = "") -> list[dict[str, str]]:
+    """author-managed prompt 的 messages：system（身份 + 军情 + 句式）+ user（听到的原话 / 通报）。
+    kind="enemy"：敌情变化的通报。"""
+    tpl = {"nudge": NUDGE_SYSTEM, "enemy": ENEMY_SYSTEM}.get(kind or ("nudge" if nudge else ""), SYSTEM_TEMPLATE)
     sys = tpl.format(context=context.strip() or "（暂无军情）", orders=format_orders())
     return [{"role": "system", "content": sys}, {"role": "user", "content": str(text or "").strip()}]
 
@@ -91,4 +117,4 @@ def clean_line(line: str, command: str) -> str:
     return text
 
 
-__all__ = ["ORDER_PHRASES", "build_messages", "clean_line", "extract_command", "format_orders"]
+__all__ = ["ENEMY_SYSTEM", "ORDER_PHRASES", "build_messages", "clean_line", "extract_command", "format_orders"]

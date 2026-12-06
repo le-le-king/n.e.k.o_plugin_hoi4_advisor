@@ -46,8 +46,8 @@ def test_adjacent_attack_keeps_one_defender_each():
     C = _load("command")
     by_prov, adj, usable = _layout()
     pg = C.plan_attack(usable, by_prov, adj, None)            # 没版图：不做纵深
-    assert [(r["dst"], len(r["addrs"])) for r in pg["rows"]] == [(20, 2), (21, 2)]
-    assert pg["depth_rows"] == [] and len(pg["used"]) == 4
+    assert [(r["dst"], len(r["addrs"])) for r in pg["rows"]] == [(20, 3), (21, 3)]      # 全上，不留守家
+    assert pg["depth_rows"] == [] and len(pg["used"]) == 6
     assert pg["all_targets"] == [20, 21] and pg["left_over"] == 0
 
 
@@ -62,10 +62,10 @@ def test_depth_units_move_toward_nearest_target():
         for a, o in r["origin"].items():
             per_origin[o] = per_origin.get(o, 0) + 1
             hops[o] = r["unit_hops"][int(a)]
-    assert per_origin == {12: 9, 13: 9, 14: 1}          # 每省留 1；只有 1 个的照派
+    assert per_origin == {12: 10, 13: 10, 14: 1}         # 全上：10 个师全派，只有 1 个的也派
     assert hops[12] == 2 and hops[14] == 3                # 借道我方省过去
-    assert len(pg["used"]) == 23 and len(pg["used_uids"]) == 23   # 一个师只接一道令
-    assert sum(p["units"] for p in pg["depth_plan"]) == 19
+    assert len(pg["used"]) == 27 and len(pg["used_uids"]) == 27   # 一个师只接一道令（3+3+10+10+1）
+    assert sum(p["units"] for p in pg["depth_plan"]) == 21
 
 
 def test_depth_does_not_path_through_enemy():
@@ -75,18 +75,18 @@ def test_depth_does_not_path_through_enemy():
     adj = {10: [20, 11], 11: [21, 10], 12: [13, 14], 13: [12], 14: [12], 20: [10, 21], 21: [11, 20]}
     pg = C.plan_attack(usable, by_prov, adj, lambda p: p in {10, 11})
     origins = {o for r in pg["depth_rows"] for o in r["origin"].values()}
-    assert origins == set() and len(pg["used"]) == 4
+    assert origins == set() and len(pg["used"]) == 6
 
 
 def test_max_targets_cap_and_left_over():
     C = _load("command")
-    by_prov = {10: [_unit(10, i) for i in range(25)]}         # 一个省 25 个师，额度够派 12 格
+    by_prov = {10: [_unit(10, i) for i in range(25)]}         # 一个省 25 个师，全上够派 12 格
     adj = {10: list(range(20, 32)), 11: []}
     usable = [{"prov": 20 + i, "from": [10], "who": {"波兰": 1}, "enemy": True, "ally": False}
               for i in range(12)]
     pg = C.plan_attack(usable, by_prov, adj, None, max_targets=10)
     assert len(pg["rows"]) == 10 and pg["left_over"] == 2 and len(pg["all_targets"]) == 12
-    assert len(pg["used"]) == 24                                   # 留 1 个守家，24 个全派出去
+    assert len(pg["used"]) == 25                                   # 全上：25 个全派出去
 
 
 def test_round_robin_does_not_starve_neighbouring_targets():
@@ -101,4 +101,4 @@ def test_round_robin_does_not_starve_neighbouring_targets():
     pg = C.plan_attack(usable, by_prov, adj, None)
     got = {p["prov"]: p["units"] for p in pg["plan"]}
     assert set(got) == {20, 21, 22}
-    assert max(got.values()) - min(got.values()) <= 4 and sum(got.values()) == 31
+    assert max(got.values()) - min(got.values()) <= 2 and sum(got.values()) == 33   # 29+4 全上，轮着分

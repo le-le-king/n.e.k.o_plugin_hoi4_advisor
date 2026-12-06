@@ -17,6 +17,35 @@ from . import tasks as tasks_mod
 from .hud import HudWindow
 
 
+def game_fingerprint() -> dict:
+    """哪一局：游戏进程 pid + 进程启动时间（同 pid 不同启动时间 = 重开过）。游戏没开返回空。"""
+    try:
+        from . import gameguard as _gg
+        pid = int(_gg._find_pid() or 0)
+    except Exception:  # noqa: BLE001
+        pid = 0
+    if not pid:
+        return {}
+    started = 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            try:
+                c, e, k, x = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+                if k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(x)):
+                    started = ((c.dwHighDateTime << 32) | c.dwLowDateTime) // 10_000_000   # 1601 起的秒
+            finally:
+                k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001 拿不到启动时间就只认 pid
+        started = 0
+    return {"pid": pid, "started": started}
+
+
 class TaskHub:
     def __init__(self, plugin, data_dir: Path, log=None, lock_key: str = "F11",
                  tasks_key: str = "F12", chat_width: int = 380, tasks_width: int = 330) -> None:
@@ -26,6 +55,9 @@ class TaskHub:
                               max_lines=8, log=self._log, class_name="NekoHoi4HudChat")
         self.win = HudWindow("任务窗", width=tasks_width, anchor="left",
                              max_lines=10, log=self._log, class_name="NekoHoi4HudTasks")
+        self._fp_checked = False          # 0.17.8：局的指纹核对过没有
+        self.enemy_line = ""               # 0.17.8：最近一条敌情变化（任务窗首行）
+        self.enemy_line = ""               # 0.17.8：最近一条敌情变化（任务窗首行）
         self.tasks = tasks_mod.TaskRegistry(data_dir, log=self._log,
                                             on_change=self.refresh_tasks, nudge=self.nudge)
         self._lock_key = lock_key
@@ -81,6 +113,27 @@ class TaskHub:
                          notify=notify, chain=chain)
         self.chat.add_line("task", f"{tasks_mod.KIND_CN.get(kind, kind)}：{title}")
 
+    def begin_step(self, title: str) -> None:
+        """画前线那种多步命令：先在任务窗挂一步「执行中」，命令自己 finish_step。"""
+        try:
+            self.tasks.begin("step", title, notify=False)
+            self.refresh_tasks()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"步骤登记失败：{type(exc).__name__}: {exc}")
+
+    def finish_step(self, title: str, note: str = "", status: str = "done") -> None:
+        for r in self.tasks.rows(20, status="running"):
+            if r["kind"] == "step" and r["title"] == title:
+                self.tasks.finish(r["id"], status, note=note)
+                break
+        self.refresh_tasks()
+
+    def enemy_changed(self, line: str) -> None:
+        """敌情监控：命令窗推一行，任务窗首行换成它。"""
+        self.enemy_line = line
+        self.chat.add_line("sys", line)
+        self.refresh_tasks()
+
     def mark(self, title: str, note: str = "", status: str = "done") -> None:
         """已经办完的事（画线、接管……）：只留档。"""
         self.tasks.begin("other", title, detail=note, notify=False)
@@ -122,14 +175,25 @@ class TaskHub:
             self.win.hide()
 
     def refresh_tasks(self) -> None:
-        rows = self.tasks.rows(10)
+        import time as _t
+        # 0.17.8（用户定的）：任务窗是给她/用户查的——只列**未完成**的命令、带已打时长；
+        # 刚完成（2 分钟内）的打勾显示一会儿再淡出
+        rows = [r for r in self.tasks.rows(30) if r["status"] == "running"
+                or (r["status"] == "done" and _t.time() - float(r.get("done_at") or 0) < 120)]
+        rows = [r for r in rows if r.get("kind") != "step" or r["status"] == "running"]
         lines = []
         for r in rows:
             mark = {"running": "▶", "done": "✓", "failed": "✗", "stopped": "■"}.get(r["status"], "·")
             prog = f" {r['progress']}/{r['total']}" if r["total"] > 1 else ""
+            mins = int(r.get("elapsed") or 0) // 60
+            dur = f" · 已 {mins} 分钟" if r["status"] == "running" and mins >= 1 else ""
             note = f" · {r['note']}" if r.get("note") else ""
             lines.append(("task" if r["status"] == "running" else "muted",
-                          f"{mark} {r['kind_cn']} {r['title']}{prog}{note}"))
+                          f"{mark} {r['kind_cn']} {r['title']}{prog}{dur}{note}"))
+        if self.enemy_line:
+            lines.insert(0, ("sys", self.enemy_line))
+        if self.enemy_line:
+            lines.insert(0, ("sys", self.enemy_line))
         if not lines:
             lines = [("muted", "还没有任务"),
                      ("muted", "她执行「进攻 / 推进 / 调兵 / 画前线」后会列在这里，"),
@@ -141,11 +205,33 @@ class TaskHub:
     # ── 每 10 秒核对 ────────────────────────────
 
     def _run_ticker(self) -> None:
+        self._confirm_game()
         while not self._stop.wait(10.0):
             try:
+                self._confirm_game()
                 self.tick()
             except Exception as exc:  # noqa: BLE001 盯任务的线程不能死
                 self._log(f"任务核对出错：{type(exc).__name__}: {exc}")
+
+    def _confirm_game(self) -> None:
+        """0.17.8：游戏连上后把局的指纹告诉清单——同一局接着盯，换局就把上一把归档、任务窗清空。"""
+        if self._fp_checked and not self.tasks.resume_pending:
+            return
+        fp = game_fingerprint()
+        if not fp.get("pid"):
+            return
+        self._fp_checked = True
+        try:
+            res = self.tasks.set_game(fp)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"核对局的指纹失败：{type(exc).__name__}: {exc}")
+            return
+        if res == "archived":
+            archived = sum(1 for r in self.tasks.rows(100, status="stopped") if (r.get("meta") or {}).get("archived"))
+            self.sys(f"换了局：上一局的 {archived} 条命令已归档，任务窗清空")
+        elif res == "resumed":
+            self.sys("同一局：接着盯上次没完成的命令")
+        self.refresh_tasks()
 
     def _ours(self) -> int:
         """玩家国家序号（缓存 5 分钟）。"""
@@ -209,7 +295,8 @@ class TaskHub:
 
     # ── 叫她 ────────────────────────────────────
 
-    def nudge(self, t: tasks_mod.Task) -> bool:
+    def nudge(self, t: tasks_mod.Task, kind: str = "done", newly: list | None = None) -> bool:
+        #" kind="progress" + newly = 这轮新拿下的省（只在拿下了时叫）；"done" = 任务全部完成
         """任务完成 → 叫她：她的模型看一眼通报，说一句下一步，拟出令就由我们照着做（0.17.6）。
 
         以前是 route.push（以为宿主会跑完整一轮）——其实只会让陪聊会话接一句嘴。
@@ -218,27 +305,32 @@ class TaskHub:
         """
         from . import voicebrain
         kind_cn = tasks_mod.KIND_CN.get(t.kind, t.kind)
-        note = t.note or "完成了"
-        stuck = [int(p) for p in (t.meta.get("stuck") or []) if str(p).lstrip("-").isdigit()]
-        stuck_txt = ""
-        if stuck:
+        namer = None
+        try:
+            namer = self._p._place_namer()
+        except Exception:  # noqa: BLE001
             namer = None
+
+        def pn(p) -> str:
             try:
-                namer = self._p._place_namer()
+                return namer(int(p)) if namer else f"省{p}"
             except Exception:  # noqa: BLE001
-                namer = None
-            names = []
-            for p in stuck[:6]:
-                try:
-                    names.append(namer(int(p)) if namer else f"省{p}")
-                except Exception:  # noqa: BLE001
-                    names.append(f"省{p}")
-            stuck_txt = "没打下来的是：" + "、".join(names) + "。"
-        failed = t.status == "failed"
-        text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。{stuck_txt}"
-                + ("一个省都没拿下来——是增兵、换方向还是停下来等玩家，请拿主意。"
-                   if failed else
-                   "能拿的已经拿了。请决定下一步：继续压、换个方向，或者停下来等玩家。"))
+                return f"省{p}"
+        s = self.tasks.summary()
+        if kind == "progress" and newly:
+            # 0.17.8：只在拿下了新省时叫——报这轮拿下哪些、那里现在有几个师、未完成还有几条
+            got = "、".join(pn(p) for p in newly[:6])
+            here = self._p._our_troops_in([int(p) for p in newly])
+            enemy = self._p._enemy_front_summary(self._p._enemy_watch.last
+                                                 if self._p._enemy_watch is not None else None)
+            text = (f"【参谋部通报·不是玩家】这轮拿下：{got}"
+                    + (f"，这些省现在有我方 {here} 个师" if here else "")
+                    + f"。{enemy}。未完成的命令还有 {s['running']} 条（hoi4_tasks 查看）。"
+                    "腾出来的师往纵深推、还是增援还在打的地方，请下令。")
+        else:
+            note = t.note or "完成了"
+            text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。"
+                    f"未完成的命令还有 {s['running']} 条。能拿的已经拿了，下一步你定。")
         route = self._p._ensure_route()
         was_active = bool(route.status().get("route_active"))
         if not route.start():

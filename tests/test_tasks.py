@@ -91,36 +91,58 @@ def test_persist_and_reload(tmp_path, reg, tasks_mod):
     assert any(row["title"] == "留档" for row in rows)
     assert rows[0]["status_cn"] in ("执行中", "完成", "已停", "失败")
 
-def test_stuck_province_closes_task_and_calls_her(tmp_path, tasks_mod):
-    """0.17.7：6 个省里 1 个啃不动——进度 stall_s 秒没变就按「打到这里为止」收口并叫她，
-    剩下的省号记在 meta.stuck 里（12-06 真机：卡了半小时，她一次都没被叫）。"""
-    calls: list[str] = []
-    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t: calls.append((t.title, t.status, t.meta.get("stuck"))) or True,
-                               nudge_gap=0.0, stall_s=100.0, fail_s=1000.0)
-    t = r.begin("attack", "全线进攻 · 3 省", targets=[10, 11, 12], chain="c1")
-    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
-    assert t.progress == 2 and t.status == "running"
-    # 刚有进度：不算啃不动
-    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
-    assert t.status == "running"
-    t.last_progress -= 150                      # 假装 150 秒没动了
-    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
-    assert t.status == "done" and "啃不动" in t.note and t.meta.get("stuck") == [12]
-    assert calls == [("全线进攻 · 3 省", "done", [12])]
-    # 叫完之后重载也读得回来
+def test_new_game_archives_last_games_tasks(tmp_path, tasks_mod):
+    """0.17.8：换局后上一把的「执行中」命令不能出现在任务窗——文件里记局的指纹，
+    游戏连上后比对：一致接着盯，不一致归档。"""
+    r = tasks_mod.TaskRegistry(tmp_path, nudge=None)
+    r.begin("attack", "上一把 · 全线进攻", targets=[10, 11], chain="old")
+    r.begin("attack", "上一把 · 推一格", targets=[12], chain="old")
+    # 插件重载（同一局）：先挂起，指纹一致才恢复
     r2 = tasks_mod.TaskRegistry(tmp_path, nudge=None)
-    assert r2.rows(1)[0]["meta"].get("stuck") == [12]
+    assert r2.resume_pending and r2.rows(10, status="running") == [] and r2.summary()["running"] == 0
+    r2.tick({10: 1}, ours_id=1)                         # 挂起时不核对
+    assert all(t.progress == 0 for t in r2._tasks)
+    r2._file_game = {"pid": 7, "started": 100}
+    assert r2.set_game({"pid": 7, "started": 100}) == "resumed"
+    assert not r2.resume_pending and len(r2.rows(10, status="running")) == 2
+    # 换局：归档、清空、不叫她
+    r3 = tasks_mod.TaskRegistry(tmp_path, nudge=None)
+    r3._file_game = {"pid": 7, "started": 100}
+    assert r3.set_game({"pid": 9, "started": 200}) == "archived"
+    assert r3.rows(10, status="running") == []
+    stopped = r3.rows(10, status="stopped")
+    assert len(stopped) == 2 and all("上一局" in s["note"] for s in stopped)
+    assert r3.summary()["failed"] == 0                    # 归档的不算失败
+
+def test_progress_nudges_only_when_a_province_is_taken(tmp_path, tasks_mod):
+    """0.17.8（用户定的）：只在**拿下了新省**时叫她——报这轮拿下哪些；没打下来的不报、不催、
+    不收口、不判失败，留在任务单上她自己查。"""
+    calls: list[tuple] = []
+    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t, kind="done", newly=None: calls.append((kind, list(newly or []), t.title)) or True,
+                               nudge_gap=0.0)
+    t = r.begin("attack", "全线进攻 · 3 省", targets=[10, 11, 12], chain="c1")
+    r.tick({10: 9, 11: 9, 12: 9}, ours_id=1)
+    assert calls == [] and t.status == "running"                  # 一个没拿下：不叫
+    r.tick({10: 1, 11: 9, 12: 9}, ours_id=1)                      # 拿下 10
+    assert calls == [("progress", [10], "全线进攻 · 3 省")]
+    r.tick({10: 1, 11: 9, 12: 9}, ours_id=1)                      # 没变化：不重复
+    assert len(calls) == 1
+    t.created -= 700                                              # 啃了十来分钟
+    r.tick({10: 1, 11: 9, 12: 9}, ours_id=1)
+    assert len(calls) == 1 and t.status == "running"              # 停滞不叫、不收口
+    r.tick({10: 1, 11: 1, 12: 1}, ours_id=1)                      # 剩下两个一起拿下 + 完成
+    assert calls[1] == ("progress", [11, 12], "全线进攻 · 3 省") and calls[2][0] == "done"
+    assert t.status == "done" and t.meta.get("done_set") == [10, 11, 12]
 
 
-def test_zero_progress_fails_and_calls_her(tmp_path, tasks_mod):
-    """一个省都没打下来，fail_s 秒后收口成「失败」——也叫她，该她决定增兵还是绕开。"""
+def test_zero_progress_never_fails_or_calls(tmp_path, tasks_mod):
     calls: list[str] = []
-    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t: calls.append(t.status) or True,
-                               nudge_gap=0.0, stall_s=100.0, fail_s=200.0)
+    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t, kind="done", newly=None: calls.append(kind) or True,
+                               nudge_gap=0.0)
     t = r.begin("attack", "推一格 → 但泽", targets=[362], chain="c2")
+    t.created -= 900
     r.tick({362: 9}, ours_id=1)
-    assert t.status == "running"
-    t.created -= 250
+    assert t.status == "running" and calls == []                  # 不判失败、不叫
+    t.created -= 2000                                             # 超过 30 分钟时限：不再盯，也不叫
     r.tick({362: 9}, ours_id=1)
-    assert t.status == "failed" and "一个省都没打下来" in t.note
-    assert calls == ["failed"]
+    assert t.status == "stopped" and calls == []

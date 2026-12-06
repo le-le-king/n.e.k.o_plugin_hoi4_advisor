@@ -222,12 +222,16 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
     """**全线进攻的分配表**（纯函数，离线可测）。
 
     三步：
-    1. 接邻的师压上去——**轮着分**：每个出发省留 1 个守家，剩下的额度在它挨着的几个目标之间
-       一人一个轮流发，哪一格都不会先被塞满（12-06 真机：第一格把一个省 29 个师全拿走，
-       旁边几格一个没有，于是「一个地点啃了很久」）；
-    2. 不挨着敌人的师——东普鲁士三十多个师里大多数是这种——按「每省留 1」的额度，
-       只借道我方/友邦控制的省，往最近的目标省开（引擎会自己找路，到前线就接着打）。
-       借道规则 `passable(p)` 拿不到（没版图）时传 None，这步就不做。
+    1. 接邻的师**全上**，轮着分：一个省挨着几个目标，就在这几个目标之间一人一个轮流发，
+       哪一格都不会先被塞满（12-06 真机：第一格把一个省 29 个师全拿走，旁边几格一个没有，
+       于是「一个地点啃了很久」）；
+    2. 不挨着敌人的师——东普鲁士三十多个师里大多数是这种——**全上**，只借道我方/友邦控制的省，
+       往最近的目标省开（引擎会自己找路，到前线就接着打）。借道规则 `passable(p)` 拿不到
+       （没版图）时传 None，这步就不做。
+
+    为什么不留守家（0.17.8，用户 12-06 晚定的）：进攻是**从自己的省往隔壁打**，打赢之后师才
+    开进敌省，这时本省空不空、空了有没有危险，由 `cut_off_report` 按「地里有没有兵」另行
+    **提示**，不由这里一刀切地留守家——真实指挥有大膘穿插，算法不替她决定。
 
     返回 rows（接邻）/ depth_rows（纵深）两组 {"dst","addrs","origin"}，used/used_uids，left_over。
     """
@@ -235,7 +239,7 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
     used_uids: set[int] = set()
     quota: dict[int, int] = {}
     for p, us in by_prov.items():
-        quota[p] = len(us) - 1 if len(us) > 1 else 1
+        quota[p] = len(us)                # 全上，不留守家（见函数头）
 
     def _send(p: int, dst: int, limit: int, rows: list[dict], plan: list[dict],
               who=None, hops: int = 0) -> int:
@@ -304,6 +308,133 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
             "used": used, "used_uids": used_uids,
             "left_over": max(0, len(usable) - len(rows)),
             "all_targets": [int(tg["prov"]) for tg in usable]}
+
+
+def dist_by_name(live, ours_name: str = "") -> tuple[dict, set[int]]:
+    """全服分布表按国名：({省: {国名: 师数}}, 我方有兵的省)。DLL 那边键是地址、reader 那边是序号，这里统一成名字。"""
+    rd = getattr(live, "reader", None)
+    if rd is not None and rd.enabled():
+        ubp = rd.units_by_prov(max_age=60.0) or {}
+        cn = rd.country_names() or {}
+        dist = {int(p): {str(cn.get(str(c), cn.get(int(c), f"国{c}"))): int(n) for c, n in (slot or {}).items()}
+                for p, slot in ubp.items()}
+    else:
+        _age, d = live.peek_dist(max_age=300)
+        d = d or {}
+        a2s = {int(r["addr"]): str(r["short"]) for r in (live.peek_named(max_age=900) or [])
+               if r.get("addr") and r.get("short")}
+        dist = {int(p): {a2s.get(int(a), f"国@{int(a):#x}"): int(n) for a, n in (slot or {}).items()}
+                for p, slot in d.items()}
+    ours = {int(p) for p, slot in dist.items()
+            if ours_name and any(k == ours_name or k in ours_name or ours_name in k for k in slot)}
+    return dist, ours
+
+
+def cut_off_report(rows: list[dict], dist: dict, ctrl: dict, names: dict, friend: set[str],
+                   adj: dict, sent_from: dict[int, int] | None = None) -> dict:
+    """断后路判定（纯函数，0.17.8）。开打之后：
+
+    - 出发省的我方兵 = 原有 − 派出的（`sent_from`，缺省按全派算）；
+    - 打下来的省（rows 的 dst）= 我方、有兵（派进去的那些）；
+    - 我方/友邦省分三类：**可进**（0 兵且四邻有带兵的敌省）、**守**（有兵且挨带兵敌省）、
+      **稳**（有兵不挨敌，或 0 兵不挨敌）。挨着的敌省没兵不算威胁。
+    对每个打下来的省，只走我方/友邦省找一条到「稳」省的路：
+      每条路都必经「可进」→ 会被断（后路靠 X，X 没兵、挨着 Z 的敌人）；
+      有路只经「守」→ 后路靠守军；有路全稳 → 不报。
+    只提示不拦——留不留人由她（或用户）决定。
+    """
+    from collections import deque
+    if sent_from is None:
+        sent_from = {}
+        for r in rows:
+            for _a, o in (r.get("origin") or {}).items():
+                sent_from[int(o)] = sent_from.get(int(o), 0) + 1
+    sent = sent_from
+    targets = {int(r["dst"]) for r in rows}
+    gained: dict[int, int] = {}
+    for r in rows:
+        gained[int(r["dst"])] = gained.get(int(r["dst"]), 0) + len(r.get("addrs") or [])
+
+    def owner_name(p: int) -> str:
+        c = ctrl.get(int(p))
+        return "" if c is None else str(names.get(int(c)) or names.get(str(c)) or f"国{c}")
+
+    def friendly_prov(p: int) -> bool:
+        if int(p) in targets:
+            return True
+        nm = owner_name(p)
+        if nm:
+            return nm in friend
+        slot = dist.get(int(p)) or {}
+        return bool(slot) and all(str(k) in friend for k in slot)
+
+    def friendly_troops(p: int) -> int:
+        if int(p) in targets:
+            return gained.get(int(p), 0)
+        n = sum(int(v) for k, v in (dist.get(int(p)) or {}).items() if str(k) in friend)
+        return max(0, n - int(sent.get(int(p), 0)))
+
+    def enemy_troops(p: int) -> int:
+        if int(p) in targets:
+            return 0                       # 这次打的省：打赢就是我们的人，不算威胁
+        return sum(int(v) for k, v in (dist.get(int(p)) or {}).items() if str(k) not in friend)
+
+    def kind(p: int) -> str:
+        if int(p) in targets:
+            return "guard" if any(enemy_troops(nb) for nb in adj.get(p) or ()) else "safe"
+        if not friendly_prov(p):
+            return "enemy"
+        n = friendly_troops(p)
+        enemy_adj = any(enemy_troops(int(nb)) for nb in adj.get(int(p)) or ())
+        if n <= 0:
+            return "open" if enemy_adj else "safe"
+        return "guard" if enemy_adj else "safe"
+
+    cut, guarded = [], []
+    for tg in sorted(targets):
+        if kind(tg) == "safe":
+            continue
+        # BFS 记录到每个格子的「最好」路径等级：0 全稳，1 经过守，2 经过可进
+        best = {tg: 0}
+        prev: dict[int, int] = {}
+        q = deque([tg])
+        reached: list[tuple[int, int]] = []
+        while q:
+            p = q.popleft()
+            for nb0 in adj.get(p) or ():
+                nb = int(nb0)
+                k = kind(nb)
+                if k == "enemy":
+                    continue
+                lvl = max(best[p], {"open": 2, "guard": 1}.get(k, 0))
+                if nb not in best or lvl < best[nb]:
+                    best[nb] = lvl
+                    prev[nb] = p
+                    if k != "safe":
+                        q.append(nb)
+                    else:
+                        reached.append((nb, lvl))
+        safe_hits = [(s, lv) for s, lv in reached if kind(s) == "safe"]
+        if not safe_hits:
+            lvl = 2 if any(best.get(p) == 2 for p in best) else 1
+            end = tg
+        else:
+            end, lvl = min(safe_hits, key=lambda x: x[1])
+        path = []
+        x = end
+        while x != tg and x in prev:
+            path.append(x)
+            x = prev[x]
+        if lvl >= 2:
+            cut.append({"dst": tg, "corridor": [p for p in path if kind(p) == "open"] or path[:1],
+                        "via": sorted({int(nb) for p in path if kind(p) == "open"
+                                       for nb in adj.get(p) or () if enemy_troops(nb)})})
+        elif lvl == 1:
+            guarded.append({"dst": tg, "guards": [p for p in path if kind(p) == "guard"]})
+    origins = {int(o) for r in rows for o in (r.get("origin") or {}).values()}
+    exposed = sorted(p for p in origins if kind(p) == "open")
+    return {"cut_off": cut, "guarded": guarded, "exposed_origins": exposed,
+            "via_enemy": sorted({int(nb) for p in exposed for nb in adj.get(p) or () if enemy_troops(nb)})}
 
 
 class Commander:
@@ -1303,7 +1434,7 @@ class Commander:
 
         三条硬规矩（和 `advance` 一致，不另立一套）：
         1. 只动**接管的师**，本国别处的师一个不碰；
-        2. 每个出发省留 1 个师守家（只剩 1 个的省照派，不然它永远不动）；
+        2. 每个出发省的师全上（0.17.8 起不留守家：打赢才会开进敌省，后路风险另由 cut_off_report 提示）；
         3. 一个师只接一道令——同一条令不能把它同时派去两个省。
 
         目的地是不是自己的地盘，由 `_apply` → `move_many` 当场读控制者判定：
@@ -1418,6 +1549,19 @@ class Commander:
             out["verified"] = False
         out["carrying"] = carrying
         out.setdefault("verified", True)
+        # 0.17.8 断后路提示（只提示不拦；算不出就不报）
+        try:
+            dist_n, _ours = dist_by_name(self._live, player_short)
+            ctrl, names, friend = self._ctrl_friends(set(by_prov), c.get("allies"))
+            if dist_n and ctrl:
+                sent_from: dict[int, int] = {}
+                for r in rows + depth_rows:
+                    for _a, o in (r.get("origin") or {}).items():
+                        sent_from[int(o)] = sent_from.get(int(o), 0) + 1
+                out["exposure"] = cut_off_report(rows + depth_rows, dist_n, ctrl, names, friend,
+                                                 c.get("adj") or {}, sent_from)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"断后路判定算不出来：{type(exc).__name__}: {exc}")
         return out
 
     def encircle(self, player_addr: int, target: str,
@@ -1645,7 +1789,7 @@ class Commander:
         怎么围）是她自己的判断，代码不提供"包抄"这种成品动作。
 
         - 只动与 target 相邻、且站在那儿的我方师；别处的守线部队**一个都不动**；
-        - 出发省各留 1 个守家（只有 1 个师时留不住，就全派出去）；
+        - 出发省的师全上（0.17.8 起不留守家：打赢才会开进敌省）；
         - 目标必须与我方相邻（隔一格就打不了，得先推进）；
         - 报告里同时列出"相邻我方省里哪几个没人"——那是防线的空档，事实给她。
         """
@@ -1691,21 +1835,9 @@ class Commander:
                 "先把部队往前推一格到 target 的邻省，下一轮再打 target。")
 
         attackers = [u for u in mine if int(u["prov"]) in set(from_provs)]
-        # **每个出发省留 1 个师守家**（0.9.23）：一开始这里是把该省的师全派走，
-        # 于是 6590 那 12 个全扑上去、那一格空了——又变成"进攻把线抽空"。
-        # 按引擎的守线规则（每省保底一个），出发省至少留 1。
-        by_prov: dict[int, list] = {}
-        for u in attackers:
-            by_prov.setdefault(int(u["prov"]), []).append(u)
+        # 0.17.8：出发省的师全上，不再「留 1 个守家」（用户 12-06 晚定的：打赢才会开进敌省，
+        # 后路风险另由 cut_off_report 按有没有兵提示，不在这里一刀切）
         keep: list[int] = []
-        send: list = []
-        for p, us in sorted(by_prov.items()):
-            if len(us) <= 1:
-                send.extend(us)          # 就一个师，没有可留的
-                continue
-            send.extend(us[:-1])         # 留最后一个在家
-            keep.append(us[-1]["uid"])
-        attackers = send
         # 相邻但我方没人驻守的省：防线空档，如实报给她
         idle_src = sorted(neighbours - set(from_provs))
 
@@ -1721,7 +1853,7 @@ class Commander:
                "moved": 0, "dry_run": dry_run}
         if dry_run:
             out["note"] = (f"要从 {len(from_provs)} 个邻省出 {len(attackers)} 个师推省 "
-                           f"{target}，出发省各留 {len(keep)} 个守家（试运行，没动手）")
+                           f"{target}（出发省全上，试运行，没动手）")
             return out
 
         r = self._apply(player_addr, rows, f"推省 {target}")
@@ -1767,7 +1899,7 @@ class Commander:
         保证填线靠三层：
 
         1. 只派**本省**的兵去打本省的当面之敌，别处的线不动；
-        2. 每个出发省各留 1 个守家（只剩 1 个的省不推，列进 `thin` 报给她）；
+        2. 出发省的师全上（0.17.8 起不留守家；`thin` 只报出发省本来就只有一个师的格子）；
         3. **正在打的那些省不重复下令**——不会把同一批师反复往墙上撞。
 
         状态存在接管记录里（`plan.offensive`），插件重载后线还在。
