@@ -80,11 +80,13 @@ def test_diff_and_alert_threshold():
     c = E_.enemy_front(dist3, ctrl, {1: G, 2: E}, {G}, adj, ours)
     d3 = E_.diff_front(b, c)
     assert E_.alert_worthy(d3, 3) and d3["section_delta"] == {E: 3}
+    ctrl4 = dict(ctrl)
+    ctrl4[P(1, 0)] = 2                                           # 我们的 (1,0) 被敌人占了：新接壤
     dist4 = dict(dist3)
-    dist4[P(2, 0)] = {E: 2}                                      # 新接壤
-    e = E_.enemy_front(dist4, ctrl, {1: G, 2: E}, {G}, adj, ours | {P(1, 0)})
+    dist4[P(1, 0)] = {E: 2}
+    e = E_.enemy_front(dist4, ctrl4, {1: G, 2: E}, {G}, adj, ours)
     d4 = E_.diff_front(c, e)
-    assert [r["prov"] for r in d4["new_border"]] == [P(2, 0)] and E_.alert_worthy(d4, 3)
+    assert [r["prov"] for r in d4["new_border"]] == [P(1, 0)] and E_.alert_worthy(d4, 3)
 
 
 def test_watcher_only_speaks_when_picture_changes():

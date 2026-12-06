@@ -9,7 +9,7 @@ import json
 import sys
 import threading
 import types
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,9 @@ def _load(name: str):
 class _FakeMain(BaseHTTPRequestHandler):
     seen: dict = {}
     port = 0
+    # HTTP/1.1 长连接：HTTP/1.0 下服务端先关连接会在 Windows 回环上偶发 RST（WinError 10053），
+    # 客户端这边就成了「路由起不来」——用例就飘了
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):  # noqa: D102
         pass
@@ -66,7 +69,7 @@ class _FakeMain(BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def fake_host(monkeypatch):
-    srv = HTTPServer(("127.0.0.1", 0), _FakeMain)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeMain)
     _FakeMain.port = srv.server_address[1]
     _FakeMain.seen = {}
     threading.Thread(target=srv.serve_forever, daemon=True).start()

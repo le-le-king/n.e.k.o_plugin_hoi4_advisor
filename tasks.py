@@ -323,6 +323,11 @@ class TaskRegistry:
         self._save()
         try:
             ok = bool(self._nudge(t, kind=kind, newly=list(newly or [])) if self._nudge else False)
+        except TypeError:
+            try:  # 老式回调只要 task 一个参数
+                ok = bool(self._nudge(t)) if self._nudge else False
+            except Exception:  # noqa: BLE001
+                ok = False
         except Exception as exc:  # noqa: BLE001
             ok = False
             self._log(f"叫她失败：{type(exc).__name__}: {exc}")

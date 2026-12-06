@@ -49,11 +49,12 @@ def test_attack_progress_and_completion(reg, tasks_mod):
     assert t.status == "running" and t.total == 3
     r.tick({10: 1, 11: 2, 12: 3}, ours_id=1)
     assert t.progress == 1 and "1/3" in t.note
+    assert calls == ["全线进攻 · 3 省"]                   # 拿下 1 个就叫一次（进度）
     r.tick(None, ours_id=1)                 # 版图没好：这轮不判
     assert t.status == "running"
     r.tick({10: 1, 11: 1, 12: 1}, ours_id=1)
     assert t.status == "done" and t.progress == 3
-    assert calls == ["全线进攻 · 3 省"]
+    assert calls == ["全线进攻 · 3 省", "全线进攻 · 3 省"]     # 进度一次 + 完成一次
 
 
 def test_chain_cap_and_timeout(reg, tasks_mod):
@@ -87,6 +88,8 @@ def test_persist_and_reload(tmp_path, reg, tasks_mod):
     r, _calls = reg
     r.begin("attack", "留档", targets=[1], chain="c9")
     r2 = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t: True)
+    assert r2.rows(10) == []                                 # 重载后先挂起，不确认是哪一局不显示
+    r2.set_game({"pid": 1, "started": 1})                 # 老文件没有局的指纹 → 归档为上一局
     rows = r2.rows(10)
     assert any(row["title"] == "留档" for row in rows)
     assert rows[0]["status_cn"] in ("执行中", "完成", "已停", "失败")
@@ -131,7 +134,7 @@ def test_progress_nudges_only_when_a_province_is_taken(tmp_path, tasks_mod):
     r.tick({10: 1, 11: 9, 12: 9}, ours_id=1)
     assert len(calls) == 1 and t.status == "running"              # 停滞不叫、不收口
     r.tick({10: 1, 11: 1, 12: 1}, ours_id=1)                      # 剩下两个一起拿下 + 完成
-    assert calls[1] == ("progress", [11, 12], "全线进攻 · 3 省") and calls[2][0] == "done"
+    assert calls[1][0] == "done"                            # 最后两格一起拿下 = 完成，只叫完成那一次
     assert t.status == "done" and t.meta.get("done_set") == [10, 11, 12]
 
 

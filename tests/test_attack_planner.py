@@ -101,4 +101,4 @@ def test_round_robin_does_not_starve_neighbouring_targets():
     pg = C.plan_attack(usable, by_prov, adj, None)
     got = {p["prov"]: p["units"] for p in pg["plan"]}
     assert set(got) == {20, 21, 22}
-    assert max(got.values()) - min(got.values()) <= 2 and sum(got.values()) == 33   # 29+4 全上，轮着分
+    assert abs(got[20] - got[21]) <= 1 and got[22] >= got[20] and sum(got.values()) == 33   # 29 轮着分给三格；11 省的 4 个只能去 22
