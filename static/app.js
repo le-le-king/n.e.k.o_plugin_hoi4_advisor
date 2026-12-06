@@ -1170,6 +1170,7 @@
     parts.push('任务：执行中 ' + (t.running || 0) + ' · 完成 ' + (t.done || 0) + (t.failed ? ' · 失败 ' + t.failed : ''));
     if (HUD.events) parts.push('读事件：' + (HUD.events.enabled ? '盯着画面' : '暂停') + '，读到 ' + ((HUD.events.stats || {}).popups || 0) + ' 个弹窗');
     if (HUD.readers) parts.push(readerText(HUD.readers));
+    if (HUD.enemy && HUD.enemy.summary) parts.push(HUD.enemy.summary + (HUD.enemy.alive ? '' : '（监控没跑）') + (HUD.enemy.last_change ? '｜最近：' + HUD.enemy.last_change : ''));
     el.textContent = parts.join(' ｜ ');
     var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');
     if (bL) bL.textContent = c && c.locked ? '解锁（可拖动）' : '锁定（鼠标穿过）';
@@ -1183,6 +1184,7 @@
     try { HUD.readers = await call('panel_reader_status', {}); } catch (e) { HUD.readers = null; }
     try { HUD.world = S.worldOk ? null : await call('world_progress', {}); } catch (e) { HUD.world = null; }
     try { HUD.parse = await call('startup_parse_progress', {}); } catch (e) { HUD.parse = null; }
+    try { HUD.enemy = await call('panel_enemy_status', {}); } catch (e) { HUD.enemy = null; }
     renderHud();
     // 工具名要看 reader 开没开（版图/前线走 exe 还是 DLL），状态到了就把清单重画一遍
     if (S.startup && (S.startup.running || S.startup.ready)) renderChecklist(S.startup, READY);
