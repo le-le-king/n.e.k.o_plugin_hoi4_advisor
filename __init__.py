@@ -6781,13 +6781,13 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             "**打仗教科书**（《猫娘打仗教科书》，约 1000 行）：机制（战斗怎么算、地形、编制、补给、计划、空军海军）、"
             "怎么打（突破/包围/防守/轮换/时机）、按你的局怎么打（1939 波兰、1940 法国、1941 苏联）、"
             "看数字下判断、一句好命令 50 例、复盘清单、术语表。"
-            "section 填章节号（如 8、18）或附录字母（a–e）；q 填关键词搜；留空 = 目录。"
+            "section 填章节号（如 8、18）或附录字母（a–j）；q 填关键词搜；留空 = 目录。"
             "用户问「怎么打」「该不该打」「为什么打不动」或你要做穿插/合围/防守决定之前调它。**只读。**"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "section": {"type": "string", "description": "章节号 0–18 或附录 a–e；留空看目录"},
+                "section": {"type": "string", "description": "章节号 0–19 或附录 a–j；留空看目录"},
                 "q": {"type": "string", "description": "关键词搜索，返回命中的小节"},
             },
             "required": [],
@@ -6829,7 +6829,7 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         # 章节号：第 N 章 / 附录 X
         want = None
         m = re.match(r"^(?:第\s*)?(\d+)(?:\s*章)?$", sec)
-        m2 = re.match(r"^(?:附录\s*)?([a-e])$", sec)
+        m2 = re.match(r"^(?:附录\s*)?([a-j])$", sec)
         for idx, (ln_no, ln) in enumerate(heads):
             title = ln.strip("# ").strip()
             if m and re.search(rf"第\s*{int(m.group(1))}\s*章", title):
