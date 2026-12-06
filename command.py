@@ -246,7 +246,7 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
         send = here[:min(len(here), limit)]
         row = next((r for r in rows if int(r["dst"]) == int(dst)), None)
         if row is None:
-            row = {"dst": int(dst), "addrs": [], "origin": {}, "hops": hops}
+            row = {"dst": int(dst), "addrs": [], "origin": {}, "hops": hops, "unit_hops": {}}
             rows.append(row)
             plan.append({"prov": int(dst), "units": 0, "who": who or {}, "hops": hops})
         pr = next(x for x in plan if int(x["prov"]) == int(dst))
@@ -255,6 +255,7 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
             used_uids.add(int(u["uid"]))
             row["addrs"].append(u["addr"])
             row["origin"][int(u["addr"])] = int(u["prov"])
+            row["unit_hops"][int(u["addr"])] = hops
             pr["units"] += 1
         quota[p] -= len(send)
         return len(send)

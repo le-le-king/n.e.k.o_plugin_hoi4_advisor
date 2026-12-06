@@ -59,9 +59,9 @@ def test_depth_units_move_toward_nearest_target():
     per_origin: dict[int, int] = {}
     hops: dict[int, int] = {}
     for r in pg["depth_rows"]:
-        for _a, o in r["origin"].items():
+        for a, o in r["origin"].items():
             per_origin[o] = per_origin.get(o, 0) + 1
-            hops[o] = r["hops"]
+            hops[o] = r["unit_hops"][int(a)]
     assert per_origin == {12: 9, 13: 9, 14: 1}          # 每省留 1；只有 1 个的照派
     assert hops[12] == 2 and hops[14] == 3                # 借道我方省过去
     assert len(pg["used"]) == 23 and len(pg["used_uids"]) == 23   # 一个师只接一道令
