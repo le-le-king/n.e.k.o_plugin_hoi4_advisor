@@ -59,3 +59,10 @@ def test_clean_line_strips_trailing_json():
     assert VB.clean_line("明白，集团军群全力指向波兰。\n{\"command\": \"x\"}", "x") == "明白，集团军群全力指向波兰。"
     assert VB.clean_line("就一句。", "") == "就一句。"
     assert VB.clean_line("", "") == ""
+
+def test_doctrine_digest_is_in_the_order_prompt():
+    """0.17.9：拟令提示词带 6 条打仗要点（教科书第 8/18 章压出来的），全文靠 hoi4_doctrine 取。"""
+    VB = _load("voicebrain")
+    assert len(VB.DOCTRINE_DIGEST) == 6
+    sys = VB.build_messages("进攻", "")[0]["content"]
+    assert "打仗要点" in sys and "1. " in sys and "合围后守口子" in sys

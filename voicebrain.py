@@ -31,9 +31,20 @@ ORDER_PHRASES: tuple[tuple[str, str], ...] = (
     ("你看一下 <地区名>", "看区域"),
 )
 
+# 打仗要点（从 doctrine.md 第 8/18 章压出来的 6 条，拟令时带着；全文用 hoi4_doctrine 取）
+DOCTRINE_DIGEST = [
+    "兵力比不到 1.3 且没装甲/制空/计划加成的段别强攻——钉住，换段打",
+    "主攻选平原或沙漠、敌军薄、纵深浅、铁路能跟上的段；山地/沼泽/大河/要塞不当主攻",
+    "一个口子只能上宽度那么多的师（平原 70 ≈ 两个 35 或三个 20），多出来的师是第二梯队或换方向",
+    "穿插前看走廊两侧敌军薄不薄、后路（插件的 ⚠）稳不稳；合围后守口子不去打口袋",
+    "离补给站 4 格以上、铁路还在转换、冬天来了——停，整补，等下一轮",
+    "拿下新省后：纵深浅就把师往前推，纵深深就整补；啃不下的格子不加兵，换方向或围而不打",
+]
+
 SYSTEM_TEMPLATE = (
     "你是《钢铁雄心4》玩家身边参谋部里负责传令的副官。玩家正在用语音说话，下面是你能听懂的军情。\n"
     "{context}\n"
+    "打仗要点：\n{digest}\n"
     "你能做的只有下面这些（括号里是实际会发生的事）：\n{orders}\n"
     "规则：\n"
     "1. 玩家的话如果是下令，就翻成上面某一种**标准命令句**（保留游戏里的地名 / 部队名 / 数字，"
@@ -86,7 +97,8 @@ def build_messages(text: str, context: str = "", *, nudge: bool = False,
     """author-managed prompt 的 messages：system（身份 + 军情 + 句式）+ user（听到的原话 / 通报）。
     kind="enemy"：敌情变化的通报。"""
     tpl = {"nudge": NUDGE_SYSTEM, "enemy": ENEMY_SYSTEM}.get(kind or ("nudge" if nudge else ""), SYSTEM_TEMPLATE)
-    sys = tpl.format(context=context.strip() or "（暂无军情）", orders=format_orders())
+    sys = tpl.format(context=context.strip() or "（暂无军情）", orders=format_orders(),
+                     digest="\n".join(f"{i + 1}. {x}" for i, x in enumerate(DOCTRINE_DIGEST)))
     return [{"role": "system", "content": sys}, {"role": "user", "content": str(text or "").strip()}]
 
 
@@ -117,4 +129,4 @@ def clean_line(line: str, command: str) -> str:
     return text
 
 
-__all__ = ["ENEMY_SYSTEM", "ORDER_PHRASES", "build_messages", "clean_line", "extract_command", "format_orders"]
+__all__ = ["DOCTRINE_DIGEST", "ENEMY_SYSTEM", "ORDER_PHRASES", "build_messages", "clean_line", "extract_command", "format_orders"]

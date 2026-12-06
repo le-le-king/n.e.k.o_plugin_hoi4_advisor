@@ -6776,6 +6776,77 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         return {"kind": got.get("kind"), "args": got.get("args")}
 
     @llm_tool(
+        name="hoi4_doctrine",
+        description=(
+            "**打仗教科书**（《猫娘打仗教科书》，约 1000 行）：机制（战斗怎么算、地形、编制、补给、计划、空军海军）、"
+            "怎么打（突破/包围/防守/轮换/时机）、按你的局怎么打（1939 波兰、1940 法国、1941 苏联）、"
+            "看数字下判断、一句好命令 50 例、复盘清单、术语表。"
+            "section 填章节号（如 8、18）或附录字母（a–e）；q 填关键词搜；留空 = 目录。"
+            "用户问「怎么打」「该不该打」「为什么打不动」或你要做穿插/合围/防守决定之前调它。**只读。**"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "section": {"type": "string", "description": "章节号 0–18 或附录 a–e；留空看目录"},
+                "q": {"type": "string", "description": "关键词搜索，返回命中的小节"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_doctrine(self, *, section: str = "", q: str = ""):
+        path = Path(config.plugin_dir()) / "doctrine.md"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "display": f"教科书读不到：{type(exc).__name__}: {exc}", "hint": "原样转发。"}
+        sec = _s(section).strip().lower()
+        query = _s(q).strip()
+        heads = [(i, ln) for i, ln in enumerate(text.splitlines()) if ln.startswith("## ") or ln.startswith("# ")]
+        if not sec and not query:
+            toc = [ln.strip("# ").strip() for _, ln in heads]
+            return {"ok": True, "display": "教科书目录：\n" + "\n".join(f"  {i + 1:02d}. {t}" for i, t in enumerate(toc)),
+                    "hint": "报章节号或关键词再调。章节号见每章标题「第 N 章」/「附录 X」。", "meta": {"lines": len(text.splitlines())}}
+        lines = text.splitlines()
+        if query:
+            hits = []
+            for i, ln in enumerate(lines):
+                if query in ln and ln.strip():
+                    start = i
+                    while start > 0 and not (lines[start].startswith("## ") or lines[start].startswith("# ")):
+                        start -= 1
+                    hits.append((start, ln.strip()[:160]))
+            if not hits:
+                return {"ok": False, "display": f"教科书里没有「{query}」。", "hint": "换个词，或看目录。"}
+            seen, body = set(), []
+            for start, ln in hits[:12]:
+                if start in seen:
+                    continue
+                seen.add(start)
+                title = lines[start].strip("# ").strip()
+                body.append(f"■ {title}\n  {ln}")
+            return {"ok": True, "display": f"「{query}」在：\n" + "\n\n".join(body),
+                    "hint": "要看整节，用 section 参数取。", "meta": {"hits": len(hits)}}
+        # 章节号：第 N 章 / 附录 X
+        want = None
+        m = re.match(r"^(?:第\s*)?(\d+)(?:\s*章)?$", sec)
+        m2 = re.match(r"^(?:附录\s*)?([a-e])$", sec)
+        for idx, (ln_no, ln) in enumerate(heads):
+            title = ln.strip("# ").strip()
+            if m and re.search(rf"第\s*{int(m.group(1))}\s*章", title):
+                want = idx
+            elif m2 and re.search(rf"附录\s*{m2.group(1).upper()}\b", title):
+                want = idx
+            elif sec and sec in title.lower():
+                want = idx
+        if want is None:
+            return {"ok": False, "display": f"没有第「{section}」这一章。", "hint": "留空看目录。"}
+        start_line = heads[want][0]
+        end_line = heads[want + 1][0] if want + 1 < len(heads) else len(lines)
+        body = "\n".join(lines[start_line:end_line]).strip()
+        return {"ok": True, "display": body, "hint": "原样转发给用户时只讲要点，别整段念。",
+                "meta": {"section": heads[want][1].strip("# ").strip(), "lines": end_line - start_line}}
+
+    @llm_tool(
         name="hoi4_lessons",
         description=(
             "**你的技能库**：记下「什么情况下不能再犯什么错」（kind=mistake）和「什么做法可以照干」（kind=works），"
