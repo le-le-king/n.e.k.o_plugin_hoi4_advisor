@@ -59,6 +59,7 @@ from . import gameguard as gameguard_mod
 from . import hostroute as hostroute_mod
 from . import hotkeys as hotkeys_mod
 from . import hud as hud_mod
+from . import lessons as lessons_mod
 from . import mic as mic_mod
 from . import oob as oob_mod
 
@@ -254,6 +255,11 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         # 0.17.0：她的任务清单 + 游戏里的命令窗/任务窗（叫她继续进攻也在这里）
         self._hub: taskhub_mod.TaskHub | None = None
         self._enemy_watch: enemyfront_mod.FrontWatcher | None = None
+        self._lessons: lessons_mod.LessonBook | None = None
+        self._last_game_fp: dict = {}
+        self._lessons_used: set[str] = set()
+        self._review_thread: threading.Thread | None = None
+        self._review_done_for: dict = {}
         # 0.17.2：读事件弹窗（截屏 + OCR）
         self._events: events_mod.EventWatcher | None = None
         # 0.9.20：开局总览改成静默留档（不生成、不播报），失败计数没意义了。
@@ -560,6 +566,120 @@ class HoI4AdvisorPlugin(NekoPluginBase):
 
     # ── 0.17.6 语音的脑子 ──────────────────────────────
 
+    # ── 0.17.9 技能库 ──────────────────────────────
+
+    def _ensure_lessons(self) -> lessons_mod.LessonBook:
+        if self._lessons is None:
+            data_dir = config.data_dir()
+            self._lessons = lessons_mod.LessonBook(data_dir, log=lambda m: logs.write(data_dir, m))
+        return self._lessons
+
+    def _lessons_context(self) -> str:
+        """给她带的那几条教训 + 用到的 id（拟令成功后算一次「派上用场」）。"""
+        try:
+            cfg = self._cfg or config.load_config()
+            if not cfg.get("lessons_enabled", True):
+                return ""
+            text, ids = self._ensure_lessons().context_text(4, 3)
+            if ids:
+                self._lessons_used.update(ids)
+            return text
+        except Exception as exc:  # noqa: BLE001 技能库出问题只是少带几条
+            logs.write(config.data_dir(), f"技能库读取失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    def _lessons_mark_used(self) -> None:
+        try:
+            if self._lessons_used:
+                self._ensure_lessons().bump_uses(sorted(self._lessons_used))
+                self._lessons_used.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _game_fingerprint(self) -> dict:
+        try:
+            fp = taskhub_mod.game_fingerprint()
+            if fp.get("pid"):
+                self._last_game_fp = fp
+            return fp
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def start_review_watch(self) -> None:
+        """游戏退出后叫她复盘一次：哪些错误不能再犯、哪些做法有效，用 hoi4_lessons 记。"""
+        if self._review_thread is not None:
+            return
+        self._review_thread = threading.Thread(target=self._review_loop, daemon=True, name="hoi4-lessons-review")
+        self._review_thread.start()
+
+    def _review_loop(self) -> None:
+        seen_pid, seen_since = 0, 0.0
+        while True:
+            time.sleep(20.0)
+            try:
+                cfg = self._cfg or config.load_config()
+                if not cfg.get("lessons_enabled", True) or not cfg.get("lessons_review_on_exit", True):
+                    continue
+                fp = self._game_fingerprint()
+                pid = int(fp.get("pid") or 0)
+                if pid:
+                    if pid != seen_pid:
+                        seen_pid, seen_since = pid, time.time()
+                    continue
+                if seen_pid and time.time() - seen_since >= 600 and self._review_done_for.get(seen_pid) is None:
+                    self._review_done_for[seen_pid] = True
+                    self._game_exit_review(dict(self._last_game_fp or {}))
+                seen_pid = 0
+            except Exception as exc:  # noqa: BLE001 复盘线程不能死
+                logs.write(config.data_dir(), f"复盘线程出错：{type(exc).__name__}: {exc}")
+
+    def _game_exit_review(self, game: dict) -> None:
+        """一局打完：她来复盘（author_chat），末尾 JSON {lessons:[{kind,text,why,tag}]} → 记进技能库。"""
+        from . import voicebrain
+        hint = self._player_hint() or {}
+        text = (f"【参谋部通报·不是玩家】这局游戏结束了（{hint.get('name') or ''}）。"
+                "请复盘：哪些错误下一局不能再犯、哪些做法可以照干。"
+                "最后一行只输出一个 JSON：{\"lessons\": [{\"kind\": \"mistake|works\", \"text\": \"一句话\", "
+                "\"why\": \"为什么\", \"tag\": \"前线|补给|编制|空军|海军|包围|防守|进攻|侦查|经济|外交|其它\"}]}，最多 6 条。")
+        route = self._ensure_route()
+        was_active = bool(route.status().get("route_active"))
+        reply, n = "", 0
+        if route.start():
+            try:
+                got = route.author_chat(
+                    [{"role": "system", "content": "你是《钢铁雄心4》玩家身边参谋部里负责记教训的副官。复盘要具体、可执行，不要客套。"},
+                     {"role": "user", "content": text}], event={"type": "game_over", "text": "游戏退出"})
+                reply = voicebrain.clean_line(got.get("line"), "")
+                control = got.get("control") or {}
+                book = self._ensure_lessons()
+                for it in (control.get("lessons") or [])[:6]:
+                    if not isinstance(it, dict) or not it.get("text"):
+                        continue
+                    try:
+                        book.record(str(it.get("kind") or "note"), str(it["text"]), str(it.get("why") or ""),
+                                    str(it.get("tag") or ""), str(hint.get("name") or ""), game,
+                                    source="her")
+                        n += 1
+                    except Exception as exc:  # noqa: BLE001 一条坏的不影响别的
+                        logs.write(config.data_dir(), f"复盘条目没记上：{type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                logs.write(config.data_dir(), f"复盘没成：{type(exc).__name__}: {exc}")
+            finally:
+                if not was_active:
+                    try:
+                        route.end()
+                    except Exception:  # noqa: BLE001
+                        pass
+        if reply:
+            hub = self._hub
+            if hub is not None:
+                hub.chat.add_line("her", reply)
+            try:
+                route.speak(reply)
+            except Exception:  # noqa: BLE001
+                pass
+        logs.write(config.data_dir(), f"这局复盘：记了 {n} 条" + ("｜" + reply if reply else ""))
+
     def _voice_context(self) -> str:
         """给她拟令用的军情：玩家国、日期、兵力架构（存档里的集团军群/集团军名单）。只拿现成缓存。"""
         lines: list[str] = []
@@ -584,6 +704,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 lines.append(f"版图：{cm.get('total')} 省有主（游戏连着）")
         except Exception:  # noqa: BLE001
             pass
+        lessons_txt = self._lessons_context()
+        if lessons_txt:
+            lines.append(lessons_txt)
         return "\n".join(lines)
 
     def _voice_brain(self, text: str) -> list[dict]:
@@ -921,6 +1044,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             self._ensure_enemy_watch()
         except Exception as exc:  # noqa: BLE001 敌情监控起不来不影响别的
             logs.write(data_dir, f"敌情图监控没起来：{type(exc).__name__}: {exc}")
+        try:
+            self.start_review_watch()
+        except Exception as exc:  # noqa: BLE001
+            logs.write(data_dir, f"复盘线程没起来：{type(exc).__name__}: {exc}")
         return hub
 
     def _hub_register(self, kind: str, title: str, targets=None, meta: dict | None = None,
@@ -1272,6 +1399,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             logs.write(config.data_dir(), f"语音调令挂起（等用户补话）：{text}")
             return {"ok": False, "ask": True, "say": say}
         logs.write(config.data_dir(), f"语音调令：{text} → {kind} ok={ok}")
+        if ok:
+            self._lessons_mark_used()          # 0.17.9：这道令成功 → 刚带上的教训算派上用场
         return {"ok": ok, "say": say}
 
     async def _order_move(self, from_place: str, to_place: str, count: int,
@@ -6645,6 +6774,78 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         if not got:
             return None
         return {"kind": got.get("kind"), "args": got.get("args")}
+
+    @llm_tool(
+        name="hoi4_lessons",
+        description=(
+            "**你的技能库**：记下「什么情况下不能再犯什么错」（kind=mistake）和「什么做法可以照干」（kind=works），"
+            "下次拟令和参谋部叫你时会自动带上。每局打完参谋部会请你复盘一次；平时想记就记。"
+            "action=record 记一条（text 一句话说清「什么情况下别干什么/该干什么」，why 为什么，tag 归类）；"
+            "action=list 查（kind/tag/关键词 q）；action=forget 删（id）；action=summary 数量。"
+            "记教训要具体到地名人名兵力，别记「要小心」这种空话。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "record / list / forget / summary"},
+                "kind": {"type": "string", "description": "mistake 不能再犯 / works 可以照干 / note 见闻"},
+                "text": {"type": "string", "description": "一句话：什么情况下别干什么 / 该干什么"},
+                "why": {"type": "string", "description": "为什么（下次好判断要不要照办）"},
+                "tag": {"type": "string", "description": "前线/补给/编制/空军/海军/包围/防守/进攻/侦查/经济/外交/其它"},
+                "q": {"type": "string", "description": "list 时按关键词过滤"},
+                "id": {"type": "string", "description": "forget 时要删的条目 id"},
+                "limit": {"type": "integer", "description": "list 最多几条，默认 20"},
+            },
+            "required": ["action"],
+        },
+    )
+    async def hoi4_lessons(self, *, action: str = "list", kind: str = "", text: str = "", why: str = "",
+                           tag: str = "", q: str = "", id: str = "", limit: int = 20):
+        act = _s(action).strip().lower() or "list"
+        cfg = self._cfg or config.load_config()
+        if not cfg.get("lessons_enabled", True):
+            return {"ok": False, "display": "技能库关着（lessons_enabled=false）。", "hint": "原样转发。"}
+        book = self._ensure_lessons()
+        if act == "record":
+            hint = self._player_hint() or {}
+            try:
+                r = book.record(_s(kind), _s(text), _s(why), _s(tag), str(hint.get("name") or ""),
+                                self._game_fingerprint(), source="her")
+            except ValueError as exc:
+                return {"ok": False, "display": f"没记上：{exc}", "hint": "把话说具体：什么情况下别干什么。"}
+            s = book.summary()
+            return {"ok": True,
+                    "display": ("记下了（" + ("和以前记的是一回事，次数 +1）" if r.get("merged") else "新条目")
+                                + f"）。技能库现在：不能再犯 {s['mistakes']} 条、可以照干 {s['works']} 条。"),
+                    "hint": "原样转发。", "meta": dict(r, summary=s)}
+        if act == "forget":
+            ok = book.forget(_s(id))
+            return {"ok": ok, "display": "删掉了。" if ok else "没找到这条。", "hint": "原样转发。"}
+        if act == "summary":
+            s = book.summary()
+            return {"ok": True, "display": f"技能库：不能再犯 {s['mistakes']} 条、可以照干 {s['works']} 条、见闻 {s['notes']} 条。",
+                    "hint": "原样转发。", "meta": s}
+        rows = book.rows(_s(kind), _s(tag), _s(q), int(limit or 20))
+        if not rows:
+            return {"ok": True, "display": "技能库里还没有这一类的条目。", "hint": "原样转发。", "meta": {"rows": []}}
+        lines = []
+        for r in rows:
+            mark = {"mistake": "✗", "works": "✓", "note": "·"}.get(r["kind"], "·")
+            rep = f"（记过 {r['repeats']} 次）" if int(r.get("repeats") or 1) > 1 else ""
+            when = r.get("date_text") or (f"{int(r.get('age_min') or 0) // 60} 小时前" if r.get("age_min", 0) < 120 else f"{int(r.get('age_min') or 0) // 1440} 天前")
+            lines.append(f"{mark} [{r['tag']}] {r['text']}{rep}" + (f"——{r['why']}" if r.get("why") else "")
+                         + f"（{r.get('country') or ''} {when}）")
+        return {"ok": True, "display": "\n".join(lines), "hint": "原样转发。",
+                "meta": {"rows": rows, "summary": book.summary()}}
+
+    @plugin_entry(
+        id="panel_lessons_status",
+        name="技能库状态",
+        description="给面板用：记了多少条不能再犯 / 可以照干。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_lessons_status(self, **_):
+        return Ok(dict(self._ensure_lessons().summary(), ok=True))
 
     @llm_tool(
         name="hoi4_enemy_front",

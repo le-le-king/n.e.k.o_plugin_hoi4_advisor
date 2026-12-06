@@ -109,6 +109,8 @@ _DEFAULT_CONFIG = {
     # ── reader 版（0.17.1）────────────────────────
     # 重活（全服版图、前线归属、部队分布）交给外部 hoi4-reader 的三个 exe，插件只读快照；
     # 快照不新鲜时自动退回 DLL 路径。exe 目录：reader_bin_dir → <数据目录>/reader_bin → <插件目录>/reader_bin
+    "lessons_enabled": True,         # 0.17.9 技能库：她记「不能再犯 / 可以照干」，拟令和叫她时带着
+    "lessons_review_on_exit": True,  # 游戏退出后叫她复盘一次，把要记的记进技能库
     "enemy_watch": True,             # 0.17.8 敌情图：每 enemy_watch_interval 秒比对一次敌军部署
     "enemy_watch_interval": 5,
     "enemy_alert_divs": 3,           # 某国净变化 ≥ 这么多师（或新接壤）才叫她；0 = 每次都叫
