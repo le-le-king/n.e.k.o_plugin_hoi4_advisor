@@ -70,17 +70,20 @@ def test_depth_units_move_toward_nearest_target():
 
 def test_depth_does_not_path_through_enemy():
     C = _load("command")
-    by_prov, adj, usable = _layout()
-    # 12、13 之间被敌人隔开（只有 10/11 可走）：13 的师绕不到，就不动
+    by_prov, _adj, usable = _layout()
+    # 12/13/14 和 10/11 之间被敌人隔开（互不邻接）：纵深的师绕不到，就一个都不动
+    adj = {10: [20, 11], 11: [21, 10], 12: [13, 14], 13: [12], 14: [12], 20: [10, 21], 21: [11, 20]}
     pg = C.plan_attack(usable, by_prov, adj, lambda p: p in {10, 11})
     origins = {o for r in pg["depth_rows"] for o in r["origin"].values()}
-    assert origins == set()
+    assert origins == set() and len(pg["used"]) == 4
 
 
 def test_max_targets_cap_and_left_over():
     C = _load("command")
-    by_prov, adj, _ = _layout()
+    by_prov = {10: [_unit(10, i) for i in range(25)]}         # 一个省 25 个师，额度够派 12 格
+    adj = {10: list(range(20, 32)), 11: []}
     usable = [{"prov": 20 + i, "from": [10], "who": {"波兰": 1}, "enemy": True, "ally": False}
               for i in range(12)]
     pg = C.plan_attack(usable, by_prov, adj, None, max_targets=10)
     assert len(pg["rows"]) == 10 and pg["left_over"] == 2 and len(pg["all_targets"]) == 12
+    assert len(pg["used"]) == 20                                   # 每格 2 个（留 1 的额度按省算：24 可派）
