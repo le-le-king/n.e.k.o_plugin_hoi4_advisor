@@ -29,7 +29,7 @@ KIND_CN = {"attack": "全线进攻", "advance": "推一格", "offensive": "进�
 class Task:
     __slots__ = ("id", "kind", "title", "detail", "targets", "meta", "notify",
                  "status", "created", "updated", "done_at", "total", "progress",
-                 "note", "nudges", "last_nudge", "chain")
+                 "note", "nudges", "last_nudge", "chain", "last_progress")
 
     def __init__(self, kind: str, title: str, detail: str = "", targets=None,
                  meta: dict | None = None, notify: bool = True, chain: str = "") -> None:
@@ -50,6 +50,7 @@ class Task:
         self.nudges = 0
         self.last_nudge = 0.0
         self.chain = chain  # 同一条「叫她」链上的任务共用一个 id，用来数叫了几次
+        self.last_progress = self.created   # 0.17.7：上一次进度变化（判「啃不动」用）
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +60,7 @@ class Task:
             "progress": self.progress, "total": self.total,
             "note": self.note, "nudges": self.nudges,
             "created": int(self.created), "updated": int(self.updated),
+            "last_progress": int(self.last_progress),
             "elapsed": int(time.time() - self.created),
             "targets": self.targets[:40], "meta": self.meta,
         }
@@ -68,7 +70,8 @@ class TaskRegistry:
     """线程安全。`tick(prov_ctrl, ours_id, prov_units)` 每 10 秒左右调一次。"""
 
     def __init__(self, data_dir: Path, log=None, on_change=None, nudge=None,
-                 max_chain_nudges: int = 6, nudge_gap: float = 75.0, ttl: float = 1800.0) -> None:
+                 max_chain_nudges: int = 6, nudge_gap: float = 75.0, ttl: float = 1800.0,
+                 stall_s: float = 180.0, fail_s: float = 300.0) -> None:
         self._dir = Path(data_dir)
         self._log = log or (lambda msg: None)
         self._on_change = on_change
@@ -76,6 +79,11 @@ class TaskRegistry:
         self._max_chain = max_chain_nudges
         self._gap = nudge_gap
         self._ttl = ttl
+        # 0.17.7：啃不动的省不再拖住整条任务——进度 stall_s 秒没变就按「打到这里为止」收口并叫她；
+        # 一个都没打下来、fail_s 秒过了也收口（失败）并叫她。用户 12-06 真机：6 个省里 1 个
+        # 啃了半小时，任务永远「执行中」，她一次都没被叫。
+        self._stall_s = float(stall_s)
+        self._fail_s = float(fail_s)
         self._lock = threading.Lock()
         self._tasks: list[Task] = []
         self._chain_nudges: dict[str, int] = {}
@@ -106,6 +114,7 @@ class TaskRegistry:
                 t.progress = int(row.get("progress") or 0)
                 t.note = row.get("note") or ""
                 t.nudges = int(row.get("nudges") or 0)
+                t.last_progress = float(row.get("last_progress") or row.get("updated") or t.created)
                 if t.status == "running":      # 插件重载时还在跑的：接着盯
                     t.status = "running"
                 self._tasks.append(t)
@@ -164,6 +173,7 @@ class TaskRegistry:
             if progress is not None and progress != t.progress:
                 t.progress = max(0, min(int(progress), t.total))
                 t.updated = time.time()
+                t.last_progress = t.updated
             if note:
                 t.note = note
                 t.updated = time.time()
@@ -173,7 +183,8 @@ class TaskRegistry:
                 t.updated = time.time()
         self._changed()
 
-    def finish(self, task_id: str, status: str, note: str = "") -> None:
+    def finish(self, task_id: str, status: str, note: str = "", keep_progress: bool = False) -> None:
+        """收口一条任务。`keep_progress`：按「打到这里为止」收口时进度如实保留（2/3 就是 2/3）。"""
         with self._lock:
             t = next((x for x in self._tasks if x.id == task_id), None)
             if t is None or t.status != "running":
@@ -183,9 +194,10 @@ class TaskRegistry:
             t.updated = t.done_at
             if note:
                 t.note = note
-            if status == "done":
+            if status == "done" and not keep_progress:
                 t.progress = t.total
-            should = bool(t.notify and status == "done" and self._nudge)
+            # 0.17.7：「失败」也叫她——一个省都啃不下来，正该她来决定增兵还是绕开
+            should = bool(t.notify and status in ("done", "failed") and self._nudge)
         self._changed()
         if should:
             self._call_her(t)
@@ -219,6 +231,17 @@ class TaskRegistry:
                     self.update(t.id, progress=prog, note=note)
                 if t.targets and prog >= len(t.targets):
                     self.finish(t.id, "done", note="目标省全部归我方")
+                    continue
+                stuck = [int(p) for p in t.targets if int(p) not in {int(d) for d in done}]
+                if 0 < prog < len(t.targets) and now - t.last_progress >= self._stall_s:
+                    self.update(t.id, note=f"{prog}/{len(t.targets)} 省归我方；剩下 {left} 个"
+                                f"啃了 {int(now - t.last_progress)} 秒没动")
+                    t.meta["stuck"] = stuck
+                    self.finish(t.id, "done", keep_progress=True,
+                                note=(f"{prog}/{len(t.targets)} 省归我方，剩下 {left} 个啃不动"))
+                elif prog == 0 and now - t.created >= self._fail_s:
+                    t.meta["stuck"] = stuck
+                    self.finish(t.id, "failed", note=f"一个省都没打下来（{int(now - t.created)} 秒）")
             elif t.kind == "move":
                 need = t.meta.get("count") or 0
                 to = t.meta.get("to") or 0

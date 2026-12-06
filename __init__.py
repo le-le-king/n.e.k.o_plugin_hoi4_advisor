@@ -3011,12 +3011,26 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                         nm = f"{nm}·省{t['prov']}"
                     seen_name[nm] = 1
                     who = "、".join(sorted(t.get("who") or {})) or "外国"
-                    bits.append(f"{nm}（{who}，{t['units']} 个师）")
+                    bits.append(f"{nm}（{who}，{t['units']} 个师）" if t["units"]
+                                else f"{nm}（{who}，空）")
                 head = (f"压上去了：{len(rows)} 个接邻的省一起"
                         f"（{'；'.join(bits)}"
                         + ("…" if len(rows) > 8 else "") + "）。")
                 if re_note:
                     head = re_note + "\n" + head
+                # 0.17.7：纵深的师也动、没接管的师说清楚——用户 12-06 真机：
+                # 「东普鲁士三十多师只有五六个动」，剩下的要么不挨着敌人（现在会往前开），
+                # 要么根本没接管（以前没人告诉他）。
+                n_depth = int(res.get("depth_units") or 0)
+                if n_depth:
+                    head += f"\n另外 {n_depth} 个不挨着敌人的师从纵深往目标开进（只借道我方/友邦的省，到前线就接着打）。"
+                unclaimed = int(res.get("unclaimed_nearby") or 0)
+                if unclaimed:
+                    head += (f"\n前线附近还有 {unclaimed} 个我国师不归我管——"
+                             "说「我来指挥第N集团军」交给我，他们才会动。")
+                left_over = int(res.get("left_over") or 0)
+                if left_over:
+                    head += f"\n这一句先压了 {len(rows)} 格，接触线上还有 {left_over} 格下一句令接着推。"
                 # 打的是不是敌国地盘：不是我们的，引擎收令但要宣战才真进去。
                 # 国名优先用"那一格里站着谁"（`who` 是按地址读出来的真名），
                 # `dst_owner` 在名字表冷的时候只有「国家#10」这种序号。
@@ -3043,17 +3057,24 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                     head += f"\n回读确认：{carrying} 个师已经带着这个目标了。"
                 say = ((f"游戏重开过，{re['army']} 重新认领了。" if re_note
                         else "") + f"{len(rows)} 个省一起压上去了，"
-                       f"{res.get('units', 0)} 个师。")
+                       f"{res.get('units', 0)} 个师"
+                       + (f"，另有 {n_depth} 个师从纵深开进" if n_depth else "")
+                       + (f"；前线附近还有 {unclaimed} 个师没接管" if unclaimed else "")
+                       + "。")
                 if foreign:
                     say += (f"那几格还是 {'、'.join(sorted(names))} 的，"
                             f"没宣战的话他们只会开到边境。")
                 elif carrying:
                     say += f"{carrying} 个师已经带着目标。"
                 if carrying:
+                    # 0.17.7：任务记**整条接触线**（all_targets），不是这一句先压的几格——
+                    # 不然「一句最多压 10 格」会让任务只盯前 10 格
+                    all_t = [int(p) for p in (res.get("all_targets") or [])] or [int(t["prov"]) for t in rows]
                     self._hub_register(
-                        "attack", f"全线进攻 · {len(rows)} 省 {res.get('units', 0)} 个师",
-                        targets=[int(t["prov"]) for t in rows],
-                        meta={"units": res.get("units", 0), "carrying": carrying},
+                        "attack", f"全线进攻 · {len(all_t)} 省 {res.get('units', 0) + n_depth} 个师",
+                        targets=all_t,
+                        meta={"units": res.get("units", 0), "carrying": carrying,
+                              "depth_units": n_depth, "unclaimed_nearby": unclaimed},
                         detail="；".join(b["prov"] if isinstance(b, dict) else str(b) for b in bits[:4]))
                 return {"ok": True, "say": say,
                         "display": head + ("\n" + body if body else ""),

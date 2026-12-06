@@ -66,6 +66,16 @@ class TaskHub:
 
     def register(self, kind: str, title: str, targets=None, meta: dict | None = None,
                  detail: str = "", notify: bool | None = None) -> None:
+        # 0.17.7：同一道令（同 kind、同一组目标省）还在执行中就不重复登记——12-06 真机
+        # 两句「进攻」登记了两条一模一样的任务，一条 6/6 完成叫了她，另一条 5/6 卡死
+        want = sorted({int(t) for t in (targets or []) if str(t).isdigit() or isinstance(t, int)})
+        for r in self.tasks.rows(50, status="running"):
+            if r["kind"] != kind:
+                continue
+            have = sorted({int(t) for t in (r.get("targets") or [])})
+            if have and want and (have == want or set(want) <= set(have)):
+                self.sys(f"这道令已经在执行中（{r['title']}），不重复登记")
+                return
         chain = self._chain if (self._chain and time.time() - self._chain_at < 6 * 3600) else ""
         self.tasks.begin(kind, title, detail=detail, targets=targets, meta=meta,
                          notify=notify, chain=chain)
@@ -209,8 +219,26 @@ class TaskHub:
         from . import voicebrain
         kind_cn = tasks_mod.KIND_CN.get(t.kind, t.kind)
         note = t.note or "完成了"
-        text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。"
-                f"部队已经到位，请决定下一步。")
+        stuck = [int(p) for p in (t.meta.get("stuck") or []) if str(p).lstrip("-").isdigit()]
+        stuck_txt = ""
+        if stuck:
+            namer = None
+            try:
+                namer = self._p._place_namer()
+            except Exception:  # noqa: BLE001
+                namer = None
+            names = []
+            for p in stuck[:6]:
+                try:
+                    names.append(namer(int(p)) if namer else f"省{p}")
+                except Exception:  # noqa: BLE001
+                    names.append(f"省{p}")
+            stuck_txt = "没打下来的是：" + "、".join(names) + "。"
+        failed = t.status == "failed"
+        text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。{stuck_txt}"
+                + ("一个省都没拿下来——是增兵、换方向还是停下来等玩家，请拿主意。"
+                   if failed else
+                   "能拿的已经拿了。请决定下一步：继续压、换个方向，或者停下来等玩家。"))
         route = self._p._ensure_route()
         was_active = bool(route.status().get("route_active"))
         if not route.start():

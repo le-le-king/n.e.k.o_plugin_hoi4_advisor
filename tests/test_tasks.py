@@ -90,3 +90,37 @@ def test_persist_and_reload(tmp_path, reg, tasks_mod):
     rows = r2.rows(10)
     assert any(row["title"] == "留档" for row in rows)
     assert rows[0]["status_cn"] in ("执行中", "完成", "已停", "失败")
+
+def test_stuck_province_closes_task_and_calls_her(tmp_path, tasks_mod):
+    """0.17.7：6 个省里 1 个啃不动——进度 stall_s 秒没变就按「打到这里为止」收口并叫她，
+    剩下的省号记在 meta.stuck 里（12-06 真机：卡了半小时，她一次都没被叫）。"""
+    calls: list[str] = []
+    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t: calls.append((t.title, t.status, t.meta.get("stuck"))) or True,
+                               nudge_gap=0.0, stall_s=100.0, fail_s=1000.0)
+    t = r.begin("attack", "全线进攻 · 3 省", targets=[10, 11, 12], chain="c1")
+    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
+    assert t.progress == 2 and t.status == "running"
+    # 刚有进度：不算啃不动
+    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
+    assert t.status == "running"
+    t.last_progress -= 150                      # 假装 150 秒没动了
+    r.tick({10: 1, 11: 1, 12: 7}, ours_id=1)
+    assert t.status == "done" and "啃不动" in t.note and t.meta.get("stuck") == [12]
+    assert calls == [("全线进攻 · 3 省", "done", [12])]
+    # 叫完之后重载也读得回来
+    r2 = tasks_mod.TaskRegistry(tmp_path, nudge=None)
+    assert r2.rows(1)[0]["meta"].get("stuck") == [12]
+
+
+def test_zero_progress_fails_and_calls_her(tmp_path, tasks_mod):
+    """一个省都没打下来，fail_s 秒后收口成「失败」——也叫她，该她决定增兵还是绕开。"""
+    calls: list[str] = []
+    r = tasks_mod.TaskRegistry(tmp_path, nudge=lambda t: calls.append(t.status) or True,
+                               nudge_gap=0.0, stall_s=100.0, fail_s=200.0)
+    t = r.begin("attack", "推一格 → 但泽", targets=[362], chain="c2")
+    r.tick({362: 9}, ours_id=1)
+    assert t.status == "running"
+    t.created -= 250
+    r.tick({362: 9}, ours_id=1)
+    assert t.status == "failed" and "一个省都没打下来" in t.note
+    assert calls == ["failed"]

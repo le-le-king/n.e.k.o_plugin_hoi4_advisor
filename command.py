@@ -34,7 +34,8 @@ ARMY_ALIASES = ("集团军", "军")
 # 一句「进攻」最多推几个省 / 最多磨多少秒。两个都是**护栏不是参数**：
 # 目的地越多，`move_many` 要逐省算路线，十几个目标省能磨掉半分钟，
 # 宿主对一次工具调用的看门狗是 30 秒——超时的话用户看到的是"没反应"。
-MAX_TARGETS_PER_ATTACK = 6
+MAX_TARGETS_PER_ATTACK = 10
+DEPTH_MAX_HOPS = 4          # 纵深的师最多借道几格去目标
 ATTACK_BUDGET = 18.0
 
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
@@ -194,6 +195,103 @@ def pick_from(spec: str, units: list[dict],
             picked[key_of(u)] = u
     return {"units": list(picked.values()),
             "uid": sorted(picked), "miss": miss}
+
+
+def _bfs_nearest_target(start: int, targets: set[int], adj: dict,
+                        passable, max_hops: int) -> tuple[int, int]:
+    """从 start 出发只走 passable 的省，找最近的目标省。返回 (目标省, 几跳)；够不着 (0, 0)。"""
+    from collections import deque
+    seen = {int(start)}
+    q = deque([(int(start), 0)])
+    while q:
+        p, h = q.popleft()
+        for nb in adj.get(p) or ():
+            nb = int(nb)
+            if nb in targets:
+                return nb, h + 1
+            if h + 1 >= max_hops or nb in seen or not passable(nb):
+                continue
+            seen.add(nb)
+            q.append((nb, h + 1))
+    return 0, 0
+
+
+def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
+                passable=None, max_targets: int = MAX_TARGETS_PER_ATTACK,
+                max_units: int = 0) -> dict:
+    """**全线进攻的分配表**（纯函数，离线可测）。
+
+    两步：
+    1. 接邻的师直接压上去（每个出发省留 1 个守家，只有 1 个的省照派）；
+    2. 0.17.7：不挨着敌人的师——东普鲁士三十多个师里大多数是这种——按「每省留 1」的额度，
+       只借道我方/友邦控制的省，往最近的目标省开（引擎会自己找路，到前线就接着打）。
+       借道规则 `passable(p)` 拿不到（没版图）时传 None，这步就不做。
+
+    返回 rows（接邻）/ depth_rows（纵深）两组 {"dst","addrs","origin"}，used/used_uids，left_over。
+    """
+    used: set[int] = set()
+    used_uids: set[int] = set()
+    quota: dict[int, int] = {}
+    for p, us in by_prov.items():
+        quota[p] = len(us) - 1 if len(us) > 1 else 1
+
+    def _send(p: int, dst: int, limit: int, rows: list[dict], plan: list[dict], who=None, hops: int = 0):
+        here = [u for u in by_prov.get(p, []) if int(u["addr"]) not in used]
+        if not here or limit <= 0:
+            return []
+        send = here[:min(len(here), limit)]
+        addrs: list[int] = []
+        origin: dict[int, int] = {}
+        for u in send:
+            used.add(int(u["addr"]))
+            used_uids.add(int(u["uid"]))
+            addrs.append(u["addr"])
+            origin[int(u["addr"])] = int(u["prov"])
+        quota[p] -= len(send)
+        rows.append({"dst": dst, "addrs": addrs, "origin": origin, "hops": hops})
+        plan.append({"prov": dst, "units": len(addrs), "who": who or {}, "hops": hops})
+        return addrs
+
+    rows: list[dict] = []
+    plan: list[dict] = []
+    usable = sorted(usable, key=lambda x: (-len(x["from"]),
+                                           -sum((x.get("who") or {}).values()),
+                                           int(x["prov"])))
+    for tg in usable:
+        if len(rows) >= max_targets:
+            break
+        got_any = False
+        for p in tg["from"]:
+            if _send(p, int(tg["prov"]), quota.get(p, 0), rows, plan, tg.get("who")):
+                got_any = True
+        if got_any and max_units and len(used) >= int(max_units):
+            break
+    rows = [r for r in rows if r["addrs"]]
+    plan = [p for p in plan if p["units"] > 0]
+
+    depth_rows: list[dict] = []
+    depth_plan: list[dict] = []
+    target_set = {int(r["dst"]) for r in rows}
+    if target_set and passable is not None:
+        for p, _us in by_prov.items():
+            allow = max(0, quota.get(p, 0))
+            if allow <= 0:
+                continue
+            free_here = [u for u in by_prov.get(p, []) if int(u["addr"]) not in used]
+            if not free_here:
+                continue
+            # 已经是接邻省又没派完的：额度用完了才会到这儿，跳过
+            if p in target_set or any(p in tg["from"] for tg in usable):
+                continue
+            tgt, hops = _bfs_nearest_target(p, target_set, adj, passable, DEPTH_MAX_HOPS)
+            if not tgt:
+                continue
+            who = next((tg.get("who") for tg in usable if int(tg["prov"]) == tgt), {})
+            _send(p, tgt, allow, depth_rows, depth_plan, who, hops)
+    return {"rows": rows, "plan": plan, "depth_rows": depth_rows, "depth_plan": depth_plan,
+            "used": used, "used_uids": used_uids,
+            "left_over": max(0, len(usable) - len(rows)),
+            "all_targets": [int(tg["prov"]) for tg in usable]}
 
 
 class Commander:
@@ -996,7 +1094,8 @@ class Commander:
         except Exception:  # noqa: BLE001 友邦读不到只是少一层过滤，不该拦住动作
             return set()
 
-    def contact(self, player_addr: int, player_short: str = "") -> dict:
+    def contact(self, player_addr: int, player_short: str = "",
+                include_empty: bool = False) -> dict:
         """**接邻关系**：我的师站在哪些省、那些省挨着哪些别人家的师。
 
         为什么不用 `front()`：那条路要先认出"交战国"，而交战国是从**正在
@@ -1081,17 +1180,71 @@ class Commander:
                 for a, c in foreign.items():
                     nm = addr_short.get(a) or f"国家@{a:#x}"
                     row["who"][nm] = row["who"].get(nm, 0) + c
+        # 0.17.7：空着的敌省也算目标（南线那种敌军撤空、我们站在旁边却不进去的格子）。
+        # 判「敌」靠版图的控制者：不是我们、不是友邦的名字（知道交战国名单时还要求在名单里）。
+        ctrl: dict = {}
+        ctrl_names: dict = {}
+        friendly_ids: set[int] = set()
+        if include_empty:
+            ctrl, ctrl_names, friendly_ids = self._ctrl_friends(my_provs, allies)
+            if ctrl:
+                for p in my_provs:
+                    for nb0 in adj.get(p) or ():
+                        nb = int(nb0)
+                        if nb in my_provs or nb in targets:
+                            continue
+                        c = int(ctrl.get(nb) or 0)
+                        if not c or c in friendly_ids:
+                            continue
+                        nm = str(ctrl_names.get(c) or ctrl_names.get(str(c)) or f"国家#{c}")
+                        if enemies and nm not in enemies:
+                            continue
+                        front.add(p)
+                        row = targets.setdefault(nb, {"prov": nb, "from": [], "who": {},
+                                                      "enemy": False, "ally": False,
+                                                      "empty": True})
+                        row["who"][nm] = 0
+                        if p not in row["from"]:
+                            row["from"].append(p)
         for nb, row in targets.items():
             row["from"].sort()
             names = set(row["who"])
-            row["enemy"] = bool(enemies and names & enemies)
+            row["enemy"] = bool(enemies and names & enemies) or bool(row.get("empty"))
             row["ally"] = bool(allies and names and names <= allies)
         return {"units": units, "mine_provs": dict(sorted(pos.items())),
                 "front_provs": sorted(front),
                 "targets": [targets[k] for k in sorted(targets)],
                 "dist_ok": True, "army": army, "reason": "",
                 "enemies_known": sorted(enemies),
-                "allies": sorted(allies)}
+                "allies": sorted(allies), "adj": adj}
+
+    def _ctrl_friends(self, my_provs: set[int] | None = None,
+                      allies: set[str] | None = None) -> tuple[dict, dict, set[int]]:
+        """版图的控制者表 + 序号→国名 + 「我方/友邦」的序号集合。拿不到版图就都空着。
+
+        友邦 = 名字在盟友名单里的国家（附属国在存档的阵营名单里）；再加我们自己
+        接管部队所站省份的控制者（附属国领土上的我方部队，所在省不算「别人家」）。
+        """
+        try:
+            cm = self._live.control_map(peek_only=True, max_stale=900.0) or {}
+        except Exception:  # noqa: BLE001 版图拿不到只是少一层判断
+            cm = {}
+        if not cm or not cm.get("ok"):
+            return {}, {}, set()
+        ctrl = {int(k): int(v) for k, v in (cm.get("prov_ctrl") or {}).items() if v}
+        names = {int(k): str(v) for k, v in (cm.get("names") or {}).items()}
+        mine = {ctrl[p] for p in (my_provs or ()) if ctrl.get(p)}
+        friend = set(mine)
+        if allies:
+            friend |= {c for c, n in names.items() if n in allies}
+        return ctrl, names, friend
+
+    def _passable_fn(self, my_provs: set[int], allies: set[str] | None = None):
+        """纵深部队的借道规则：只走我方/友邦控制的省。没版图就返回 None（不做纵深那步）。"""
+        ctrl, _names, friend = self._ctrl_friends(my_provs, allies)
+        if not ctrl:
+            return None
+        return lambda p: int(ctrl.get(int(p), 0) or 0) in friend
 
     def draw_front(self, player_addr: int, player_short: str = "",
                    max_units: int = 0, dry_run: bool = False,
@@ -1148,7 +1301,8 @@ class Commander:
         st = self._read_state()
         if not st:
             return {"active": False}
-        c = self.contact(player_addr, player_short)
+        dist_full = self._live.peek_dist(max_age=300)[1] or {}
+        c = self.contact(player_addr, player_short, include_empty=True)
         if not c["dist_ok"]:
             raise CommandError("no_data", c["reason"],
                                "过十几秒重试；别在这时候替她编一个目标出来。")
@@ -1181,66 +1335,43 @@ class Commander:
         for u in pool:
             by_prov.setdefault(int(u["prov"]), []).append(u)
 
-        used: set[int] = set()
-        used_uids: set[int] = set()
-        # 每个出发省「一共能派出几个」：n-1（留 1 个守家）；只有 1 个的省照派，
-        # 否则它永远不动。按省记账，不是按格记账——同一个省挨着两个目标时，
-        # 两边加起来的出兵数不能超过这个额度，不然留的那个守家师会被下一格
-        # 顺手带走（真机就是"每省留 1 个"变成了"每格留 1 个"）。
-        quota: dict[int, int] = {}
-        for p, us in by_prov.items():
-            quota[p] = len(us) - 1 if len(us) > 1 else 1
-        rows: list[dict] = []
-        plan: list[dict] = []
-        # 一句「进攻」最多推几个省：每一格都要单独算一遍路线，十格以上就会
-        # 把宿主的 30 秒看门狗撞穿。先按"我这边的师挨得最多"排，压那些
-        # 真有兵对着的格子；剩下的下一句令接着推（`left_over` 会说出来）。
-        usable.sort(key=lambda t: (-len(t["from"]),
-                                   -sum((t.get("who") or {}).values()),
-                                   int(t["prov"])))
-        for t in usable:
-            if len(rows) >= MAX_TARGETS_PER_ATTACK:
-                break
-            addrs: list[int] = []
-            origin: dict[int, int] = {}
-            for p in t["from"]:
-                if quota.get(p, 0) <= 0:
-                    continue
-                here = [u for u in by_prov.get(p, [])
-                        if int(u["addr"]) not in used]
-                if not here:
-                    continue
-                send = here[:min(len(here), quota[p])]
-                for u in send:
-                    used.add(int(u["addr"]))
-                    used_uids.add(int(u["uid"]))
-                    addrs.append(u["addr"])
-                    origin[int(u["addr"])] = int(u["prov"])
-                quota[p] -= len(send)
-            if not addrs:
-                continue
-            rows.append({"dst": int(t["prov"]), "addrs": addrs,
-                         "origin": origin})
-            plan.append({"prov": int(t["prov"]), "units": len(addrs),
-                         "who": t["who"], "enemy": t["enemy"]})
-            if max_units and len(used) >= int(max_units):
-                break
-
+        # 0.17.7：分配表挪进纯函数 plan_attack（接邻 + 纵深），离线可测
+        passable = self._passable_fn(set(by_prov), c.get("allies"))
+        pg = plan_attack(usable, by_prov, c.get("adj") or {}, passable,
+                         MAX_TARGETS_PER_ATTACK, max_units)
+        rows, plan = pg["rows"], pg["plan"]
+        depth_rows, depth_plan = pg["depth_rows"], pg["depth_plan"]
+        used_uids = pg["used_uids"]
         n_units = sum(p["units"] for p in plan)
+        n_depth = sum(p["units"] for p in depth_plan)
+        # 前线附近站着、但不归我管的我国师数（用户看「三十多个师只动了五六个」时，
+        # 得知道剩下的不是没动，是没接管）
+        unclaimed = 0
+        try:
+            near = set(by_prov) | set(c.get("front_provs") or [])
+            for p in near:
+                unclaimed += max(0, int((dist_full.get(p) or {}).get(player_addr, 0)) - len(by_prov.get(p, [])))
+        except Exception:  # noqa: BLE001 算不出就不报
+            unclaimed = 0
         out = {"active": True, "army": c["army"], "targets": plan,
                "units": n_units, "dry_run": dry_run,
+               "depth_targets": depth_plan, "depth_units": n_depth,
+               "unclaimed_nearby": max(0, unclaimed),
                "skipped_ally": [t["prov"] for t in skipped_ally],
-               "left_over": max(0, len(usable) - len(rows)),
+               "left_over": pg["left_over"],
+               "all_targets": pg["all_targets"],
                "enemies_known": c["enemies_known"], "moved": 0}
         if not rows:
             out["note"] = ("接邻的那些省里，我手上没有能动的师"
                            "（都在别的任务上或者已经派出去了）。")
             return out
+
         if dry_run:
-            out["note"] = (f"试运行：{len(plan)} 个省一起压，出动 {n_units} 个师。")
+            out["note"] = (f"试运行：{len(plan)} 个省一起压，接邻出动 {n_units} 个师"
+                           + (f"，纵深另有 {n_depth} 个师往目标开" if n_depth else "") + "。")
             return out
 
-        r = self._apply(player_addr, rows, "全线进攻",
+        r = self._apply(player_addr, rows + depth_rows, "全线进攻",
                         deadline=time.time() + ATTACK_BUDGET)
         out["moved"] = r["done"]
         out["failed"] = r["failed"]
