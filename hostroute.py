@@ -290,6 +290,24 @@ class HostRoute:
                 pass
         return "default"
 
+    def author_chat(self, messages: list[dict], event: dict | None = None,
+                    timeout: float = 40.0) -> dict:
+        """游戏作者通道（0.17.6）：我们写完整 messages，宿主用她的模型跑一轮（800 token），
+        回 {"line": "一句话", "control": {"command": "…"}}。要先 route/start（没路由就 game_route_inactive）。
+
+        12-06 真机：0.3–0.5 秒回，口语「所以我说让你指挥这一个集团军群去打波兰」→ line「明白，集团军群
+        全力指向波兰。」+ command。宿主把末尾 JSON 切进 control；没切到时我们自己也兜底。
+        """
+        body = {"session_id": self._route_session_id(),
+                "event": event or {"type": "voice"},
+                "prompt": {"mode": "author-managed", "messages": messages}}
+        got = self._post(f"/api/game/{self._game_type}/chat", body, timeout=timeout)
+        if got.get("skipped") or got.get("handled") is False:
+            reason = got.get("reason") or got.get("skipped") or "没跑"
+            raise RouteError(f"宿主没跑这轮（{reason}）", "游戏路由没接上就先 route/start")
+        return {"line": str(got.get("line") or ""), "control": dict(got.get("control") or {}),
+                "raw": got}
+
     def push(self, text: str) -> dict:
         """把"我说的这句话"塞进对话。成功 = 聊天窗里已经出现这条用户气泡。"""
         if not text.strip():

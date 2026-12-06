@@ -121,7 +121,9 @@ class TaskHub:
             lines.append(("task" if r["status"] == "running" else "muted",
                           f"{mark} {r['kind_cn']} {r['title']}{prog}{note}"))
         if not lines:
-            lines = [("muted", "还没有任务")]
+            lines = [("muted", "还没有任务"),
+                     ("muted", "她执行「进攻 / 推进 / 调兵 / 画前线」后会列在这里，"),
+                     ("muted", "做完了在这里打勾，并在命令窗叫你。")]
         s = self.tasks.summary()
         self.win.set_lines(lines, status=f"执行中 {s['running']} · 完成 {s['done']}" +
                            (f" · 失败 {s['failed']}" if s["failed"] else ""))
@@ -198,27 +200,52 @@ class TaskHub:
     # ── 叫她 ────────────────────────────────────
 
     def nudge(self, t: tasks_mod.Task) -> bool:
-        """任务完成 → 送一条参谋部通报进对话（宿主跑完整一轮，她可以接着下命令）。"""
+        """任务完成 → 叫她：她的模型看一眼通报，说一句下一步，拟出令就由我们照着做（0.17.6）。
+
+        以前是 route.push（以为宿主会跑完整一轮）——其实只会让陪聊会话接一句嘴。
+        现在走 author-managed：通报进去，她的话出来；control.command 有令就交给解析器执行，
+        这样「推进一格完成 → 她接着下令」才真的接得上。
+        """
+        from . import voicebrain
         kind_cn = tasks_mod.KIND_CN.get(t.kind, t.kind)
         note = t.note or "完成了"
         text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。"
-                f"请看一眼前线（hoi4_take_command action=status / hoi4_frontline），"
-                f"决定是继续推进还是调整：继续就用 hoi4_take_command 的 attack（全线压上）"
-                f"或 advance（推一格），要调整就说你的判断。只说要做的事，不用客套。")
+                f"部队已经到位，请决定下一步。")
         route = self._p._ensure_route()
         was_active = bool(route.status().get("route_active"))
         if not route.start():
             self.sys(f"想叫她，但游戏路由没接上：{route.status().get('route_error')}")
             return False
+        reply, err, cmd = "", "", ""
         try:
-            route.push(text)
+            got = route.author_chat(self._p._nudge_brain(text), event={"type": "task_done", "text": text})
+            cmd = voicebrain.extract_command(got.get("control"), got.get("line"))
+            reply = voicebrain.clean_line(got.get("line"), cmd)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
         finally:
             if not was_active:
                 try:
                     route.end()
                 except Exception:  # noqa: BLE001
                     pass
-        self.sys(f"叫她了：{kind_cn}「{t.title}」{note}")
+        if reply:
+            self.chat.add_line("her", reply)
+            try:
+                route.speak(reply)
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"叫她的话没能念出来：{exc}")
+        if cmd:
+            try:
+                res = self._p._voice_order(cmd)
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "say": f"{type(exc).__name__}: {exc}"}
+            if res and res.get("ok"):
+                self.chat.add_line("task", f"她接着下令：{cmd} → {res.get('say', '')}")
+                self.sys(f"她接着下令：{cmd}")
+            else:
+                self.sys(f"她拟的令没做成：{cmd}（{(res or {}).get('say', '')}）")
+        self.sys(f"叫她了：{kind_cn}「{t.title}」{note}" + (f"｜{err}" if err else ""))
         return True
 
     # ── 状态 ────────────────────────────────────

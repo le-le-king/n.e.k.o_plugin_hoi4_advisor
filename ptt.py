@@ -118,7 +118,7 @@ class PushToTalk(threading.Thread):
                  overlay: bool = False, overlay_width: int = 720,
                  overlay_height: int = 108, overlay_margin: int = 190,
                  route: "hostroute.HostRoute | None" = None,
-                 order=None) -> None:
+                 order=None, brain=None) -> None:
         super().__init__(daemon=True, name="hoi4-ptt")
         self._data_dir = Path(data_dir)
         self._log = log or (lambda msg: None)
@@ -132,6 +132,8 @@ class PushToTalk(threading.Thread):
         self._route = route
         # 语音调令：text -> {"ok":bool,"say":str} 或 None（不是调令）
         self._order = order
+        # 0.17.6 脑子：text -> author-managed messages（她的模型把口语翻成标准命令句）
+        self._brain = brain
         self._overlay_on = bool(overlay)
         self._stop_evt = threading.Event()
         self._state = _State.idle
@@ -489,6 +491,48 @@ class PushToTalk(threading.Thread):
         self._show("thinking", f"我：{text}", "她正在想…", pinned=True)
         self._ask(text, held, peak, asr_ms)
 
+    def _ask_brain(self, text: str, order: dict | None) -> tuple[str, str, str]:
+        """她的模型翻命令 → 我们动手。返回 (kind, reply, err)。"""
+        from . import voicebrain
+        kind, reply, err = "chat", "", ""
+        was_active = bool(self._route.status().get("route_active"))
+        try:
+            if not was_active and not self._route.start():
+                raise hostroute.RouteError(self._route.status().get("route_error") or "游戏路由没接上",
+                                           "点一下插件里的「开启按住说话」重试")
+            got = self._route.author_chat(self._brain(text), event={"type": "voice", "text": text})
+            cmd = voicebrain.extract_command(got.get("control"), got.get("line"))
+            reply = voicebrain.clean_line(got.get("line"), cmd)
+            if cmd:
+                kind = "order"
+                res = self._order(cmd) if self._order else None
+                if res is None:
+                    err = f"她拟的令「{cmd}」不是这里能做的"
+                elif res.get("ok"):
+                    say = str(res.get("say") or "").strip()
+                    reply = (reply + " " + say).strip() if reply else say
+                    self._log(f"她拟令：{cmd}｜照做了：{say}")
+                elif res.get("ask"):
+                    reply = (reply + " " + str(res.get("say") or "")).strip()
+                else:
+                    err = f"她拟的令「{cmd}」没做成：{res.get('say') or ''}".strip()
+        except hostroute.RouteError as exc:
+            err = exc.message
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+        finally:
+            if not was_active:
+                try:
+                    self._route.end()
+                except Exception:  # noqa: BLE001
+                    pass
+        if reply and not err:
+            try:
+                self._route.speak(reply)
+            except hostroute.RouteError as exc:
+                self._note(f"她的话没能念出来（{exc.message}）", err=True)
+        return kind, reply, err
+
     def _ask(self, text: str, held: float, peak: int, asr_ms: float) -> None:
         """一句话的后续：先看是不是一道调令，不是就走宿主对话窗。"""
         reply = ""
@@ -505,7 +549,7 @@ class PushToTalk(threading.Thread):
                 self._log(f"语音调令解析出错（当普通聊天处理）："
                           f"{type(exc).__name__}: {exc}")
 
-        if order is not None:
+        if order is not None and (order.get("ok") or order.get("ask")):
             # 调令：插件自己动手，不等模型
             kind = "order"
             reply = str(order.get("say") or "").strip()
@@ -518,6 +562,11 @@ class PushToTalk(threading.Thread):
                 except hostroute.RouteError as exc:
                     # 令确实执行了，只是没念出来：算这一轮成功，别把统计搞脏
                     self._note(f"结果没能播出来（{exc.message}）", err=True)
+            self._state = _State.idle
+        elif self._brain is not None and self._route is not None:
+            # 0.17.6：解析器没认出来（或拟的令没做成）→ 交她的模型翻成标准命令句，我们照着动手。
+            # 不再走 push/wait_reply：宿主游戏路由的陪聊会话只会接一句嘴，不会动手。
+            kind, reply, err = self._ask_brain(text, order)
             self._state = _State.idle
         else:
             # 普通聊天：塞进宿主对话窗（她会自动出现"我：…"气泡），取回她的回答

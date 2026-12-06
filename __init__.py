@@ -546,13 +546,51 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             overlay_margin=int(cfg.get("ptt_overlay_margin", 190)),
             route=self._ensure_route(),
             order=(self._voice_order if bool(cfg.get("ptt_voice_order", True)) else None),
+            # 0.17.6：解析器没认出来的话交她的模型翻成标准命令句，再由我们动手
+            brain=(self._voice_brain if bool(cfg.get("ptt_voice_order", True)) else None),
         )
         self._ptt.start()
         logs.write(data_dir,
                    f"按住说话已启动：{self._ptt.status()['key']}（识别 {engine}，"
                    f"说的话和她的回答都进聊天窗；语音调令 "
-                   f"{'开' if cfg.get('ptt_voice_order', True) else '关'}）")
+                   f"{'开（她的模型拟令）' if cfg.get('ptt_voice_order', True) else '关'}）")
         return self._ptt
+
+    # ── 0.17.6 语音的脑子 ──────────────────────────────
+
+    def _voice_context(self) -> str:
+        """给她拟令用的军情：玩家国、日期、兵力架构（存档里的集团军群/集团军名单）。只拿现成缓存。"""
+        lines: list[str] = []
+        try:
+            hint = self._player_hint() or {}
+            who = hint.get("name") or hint.get("tag") or ""
+            if who:
+                lines.append(f"玩家玩的是：{who}")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            oob = self._oob_text() or ""
+            head = [ln for ln in oob.splitlines() if ln.strip()][:14]
+            if head:
+                lines.append("兵力架构（存档）：")
+                lines.extend("  " + ln.strip() for ln in head)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cm = self._live().control_map(peek_only=True, max_stale=900.0) or {}
+            if cm.get("ok"):
+                lines.append(f"版图：{cm.get('total')} 省有主（游戏连着）")
+        except Exception:  # noqa: BLE001
+            pass
+        return "\n".join(lines)
+
+    def _voice_brain(self, text: str) -> list[dict]:
+        from . import voicebrain
+        return voicebrain.build_messages(text, self._voice_context())
+
+    def _nudge_brain(self, text: str) -> list[dict]:
+        from . import voicebrain
+        return voicebrain.build_messages(text, self._voice_context(), nudge=True)
 
     def _ensure_readers(self) -> None:
         """0.17.1 reader 版：reader_mode 开着就把三个 exe 拉起来，并每 60 秒看一眼有没有死掉。"""
@@ -6342,6 +6380,46 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         st["ok"] = True
         st["processes"] = rd.alive()
         return Ok(st)
+
+    @plugin_entry(
+        id="panel_voice_try",
+        name="试一句语音命令",
+        description="给面板用：输入一句话，看她的模型会把它翻成哪道令（只拟令，不动手）。",
+        input_schema={"type": "object",
+                      "properties": {"text": {"type": "string", "description": "你（对麦克风）会说的话"}},
+                      "required": ["text"], "additionalProperties": False},
+    )
+    async def entry_voice_try(self, text: str, **_):
+        from . import voicebrain
+        text = _s(text).strip()
+        if not text:
+            return Ok({"ok": False, "error": "没给话"})
+        order = await asyncio.to_thread(self._voice_order_dry, text)
+        if order is not None:
+            return Ok({"ok": True, "kind": "parser", "parser": order, "line": "", "command": "", "text": text})
+        route = self._ensure_route()
+        was_active = bool(route.status().get("route_active"))
+        if not route.start():
+            return Ok({"ok": False, "error": f"游戏路由没接上：{route.status().get('route_error')}"})
+        try:
+            got = await asyncio.to_thread(route.author_chat, self._voice_brain(text),
+                                          {"type": "voice", "text": text})
+        finally:
+            if not was_active:
+                await asyncio.to_thread(route.end)
+        cmd = voicebrain.extract_command(got.get("control"), got.get("line"))
+        return Ok({"ok": True, "kind": "brain", "text": text, "line": voicebrain.clean_line(got.get("line"), cmd),
+                   "command": cmd, "control": got.get("control") or {}})
+
+    def _voice_order_dry(self, text: str) -> dict | None:
+        """只认令、不动手（panel_voice_try 用）：解析器认得就报它认成了什么。"""
+        try:
+            got = voiceorder_mod.parse(text)
+        except Exception:  # noqa: BLE001
+            return None
+        if not got:
+            return None
+        return {"kind": got.get("kind"), "args": got.get("args")}
 
     @plugin_entry(
         id="panel_events_status",
