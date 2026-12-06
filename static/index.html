@@ -427,6 +427,11 @@ button.small { padding: 4px 10px; font-size: 12px; }
         <button id="hud-events" class="ghost small">读事件</button>
       </div>
       <div class="muted small" id="hud-status">命令窗 / 任务窗状态读取中…</div>
+      <div class="hudrow">
+        <input id="voice-try" class="small" placeholder="试着说一句（对麦克风会说的话），看她翻成哪道令" style="flex:1;min-width:160px">
+        <button id="voice-try-go" class="ghost small">试一句</button>
+      </div>
+      <div class="muted small" id="voice-try-out">语音拟令：解析器认不出的句子会交她的模型翻成标准命令，再由插件动手（不动部队）。</div>
     </div>
 
     <div class="acts">
@@ -1856,6 +1861,20 @@ button.small { padding: 4px 10px; font-size: 12px; }
     if (bE) bE.onclick = async function () {
       try { await call('panel_events_set', { enabled: !(HUD.events && HUD.events.enabled) }); } catch (e) { toast('读事件切换失败：' + e.message); }
       loadHud();
+    };
+    var vIn = $('voice-try'), vGo = $('voice-try-go'), vOut = $('voice-try-out');
+    if (vGo) vGo.onclick = async function () {
+      var text = (vIn && vIn.value || '').trim();
+      if (!text) { toast('先写一句你会说的话'); return; }
+      vGo.disabled = true;
+      if (vOut) vOut.textContent = '她想一下…';
+      try {
+        var r = await call('panel_voice_try', { text: text });
+        if (!r || r.ok === false) { vOut.textContent = '没成：' + ((r && r.error) || '未知原因'); }
+        else if (r.kind === 'parser') { vOut.textContent = '「' + text + '」→ 本地解析器直接认得：' + (r.parser && r.parser.kind || '') + '（按住 F7 说就会照做）'; }
+        else { vOut.textContent = '「' + text + '」→ 她说：' + (r.line || '（没说话）') + (r.command ? '｜拟令：' + r.command : '｜不是命令'); }
+      } catch (e) { vOut.textContent = '没成：' + e.message; }
+      vGo.disabled = false;
     };
   }
 

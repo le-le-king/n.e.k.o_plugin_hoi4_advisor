@@ -1210,6 +1210,20 @@
       try { await call('panel_events_set', { enabled: !(HUD.events && HUD.events.enabled) }); } catch (e) { toast('读事件切换失败：' + e.message); }
       loadHud();
     };
+    var vIn = $('voice-try'), vGo = $('voice-try-go'), vOut = $('voice-try-out');
+    if (vGo) vGo.onclick = async function () {
+      var text = (vIn && vIn.value || '').trim();
+      if (!text) { toast('先写一句你会说的话'); return; }
+      vGo.disabled = true;
+      if (vOut) vOut.textContent = '她想一下…';
+      try {
+        var r = await call('panel_voice_try', { text: text });
+        if (!r || r.ok === false) { vOut.textContent = '没成：' + ((r && r.error) || '未知原因'); }
+        else if (r.kind === 'parser') { vOut.textContent = '「' + text + '」→ 本地解析器直接认得：' + (r.parser && r.parser.kind || '') + '（按住 F7 说就会照做）'; }
+        else { vOut.textContent = '「' + text + '」→ 她说：' + (r.line || '（没说话）') + (r.command ? '｜拟令：' + r.command : '｜不是命令'); }
+      } catch (e) { vOut.textContent = '没成：' + e.message; }
+      vGo.disabled = false;
+    };
   }
 
   async function pollReadinessPhase(maxWaitMs) {
