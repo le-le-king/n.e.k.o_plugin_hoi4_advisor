@@ -86,4 +86,19 @@ def test_max_targets_cap_and_left_over():
               for i in range(12)]
     pg = C.plan_attack(usable, by_prov, adj, None, max_targets=10)
     assert len(pg["rows"]) == 10 and pg["left_over"] == 2 and len(pg["all_targets"]) == 12
-    assert len(pg["used"]) == 20                                   # 每格 2 个（留 1 的额度按省算：24 可派）
+    assert len(pg["used"]) == 24                                   # 留 1 个守家，24 个全派出去
+
+
+def test_round_robin_does_not_starve_neighbouring_targets():
+    """一个省 29 个师挨着 3 格、旁边省 4 个师挨着其中 1 格：轮流分，哪一格都不能先被塞满
+    （12-06 真机：第一格拿走 28 个，旁边两格一个没有，于是「一个地点啃了很久」）。"""
+    C = _load("command")
+    by_prov = {10: [_unit(10, i) for i in range(29)], 11: [_unit(11, i) for i in range(4)]}
+    adj = {10: [20, 21, 22, 11], 11: [22, 10], 20: [10], 21: [10], 22: [10, 11]}
+    usable = [{"prov": 20, "from": [10], "who": {"波兰": 2}, "enemy": True, "ally": False},
+              {"prov": 21, "from": [10], "who": {"波兰": 2}, "enemy": True, "ally": False},
+              {"prov": 22, "from": [10, 11], "who": {"波兰": 2}, "enemy": True, "ally": False}]
+    pg = C.plan_attack(usable, by_prov, adj, None)
+    got = {p["prov"]: p["units"] for p in pg["plan"]}
+    assert set(got) == {20, 21, 22}
+    assert max(got.values()) - min(got.values()) <= 4 and sum(got.values()) == 31

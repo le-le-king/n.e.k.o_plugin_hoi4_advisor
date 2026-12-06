@@ -221,9 +221,11 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
                 max_units: int = 0) -> dict:
     """**全线进攻的分配表**（纯函数，离线可测）。
 
-    两步：
-    1. 接邻的师直接压上去（每个出发省留 1 个守家，只有 1 个的省照派）；
-    2. 0.17.7：不挨着敌人的师——东普鲁士三十多个师里大多数是这种——按「每省留 1」的额度，
+    三步：
+    1. 接邻的师压上去——**轮着分**：每个出发省留 1 个守家，剩下的额度在它挨着的几个目标之间
+       一人一个轮流发，哪一格都不会先被塞满（12-06 真机：第一格把一个省 29 个师全拿走，
+       旁边几格一个没有，于是「一个地点啃了很久」）；
+    2. 不挨着敌人的师——东普鲁士三十多个师里大多数是这种——按「每省留 1」的额度，
        只借道我方/友邦控制的省，往最近的目标省开（引擎会自己找路，到前线就接着打）。
        借道规则 `passable(p)` 拿不到（没版图）时传 None，这步就不做。
 
@@ -235,37 +237,46 @@ def plan_attack(usable: list[dict], by_prov: dict[int, list[dict]], adj: dict,
     for p, us in by_prov.items():
         quota[p] = len(us) - 1 if len(us) > 1 else 1
 
-    def _send(p: int, dst: int, limit: int, rows: list[dict], plan: list[dict], who=None, hops: int = 0):
+    def _send(p: int, dst: int, limit: int, rows: list[dict], plan: list[dict],
+              who=None, hops: int = 0) -> int:
+        """从 p 派最多 limit 个师去 dst；同一个目标的师并进同一行。返回派了几个。"""
         here = [u for u in by_prov.get(p, []) if int(u["addr"]) not in used]
         if not here or limit <= 0:
-            return []
+            return 0
         send = here[:min(len(here), limit)]
-        addrs: list[int] = []
-        origin: dict[int, int] = {}
+        row = next((r for r in rows if int(r["dst"]) == int(dst)), None)
+        if row is None:
+            row = {"dst": int(dst), "addrs": [], "origin": {}, "hops": hops}
+            rows.append(row)
+            plan.append({"prov": int(dst), "units": 0, "who": who or {}, "hops": hops})
+        pr = next(x for x in plan if int(x["prov"]) == int(dst))
         for u in send:
             used.add(int(u["addr"]))
             used_uids.add(int(u["uid"]))
-            addrs.append(u["addr"])
-            origin[int(u["addr"])] = int(u["prov"])
+            row["addrs"].append(u["addr"])
+            row["origin"][int(u["addr"])] = int(u["prov"])
+            pr["units"] += 1
         quota[p] -= len(send)
-        rows.append({"dst": dst, "addrs": addrs, "origin": origin, "hops": hops})
-        plan.append({"prov": dst, "units": len(addrs), "who": who or {}, "hops": hops})
-        return addrs
+        return len(send)
 
     rows: list[dict] = []
     plan: list[dict] = []
     usable = sorted(usable, key=lambda x: (-len(x["from"]),
                                            -sum((x.get("who") or {}).values()),
                                            int(x["prov"])))
-    for tg in usable:
-        if len(rows) >= max_targets:
-            break
-        got_any = False
-        for p in tg["from"]:
-            if _send(p, int(tg["prov"]), quota.get(p, 0), rows, plan, tg.get("who")):
-                got_any = True
-        if got_any and max_units and len(used) >= int(max_units):
-            break
+    take = usable[:max_targets] if max_targets else usable
+    # 第 1 步：轮着分
+    progressed = True
+    while progressed and (not max_units or len(used) < int(max_units)):
+        progressed = False
+        for tg in take:
+            for p in tg["from"]:
+                if quota.get(p, 0) <= 0:
+                    continue
+                if _send(p, int(tg["prov"]), 1, rows, plan, tg.get("who")):
+                    progressed = True
+            if max_units and len(used) >= int(max_units):
+                break
     rows = [r for r in rows if r["addrs"]]
     plan = [p for p in plan if p["units"] > 0]
 
