@@ -68,7 +68,9 @@ from . import panel as panel_mod
 from . import places as places_mod
 from . import ptt as ptt_mod
 from . import reader_fetch as reader_fetch_mod
+from . import situation as situation_mod
 from . import squads as squads_mod
+from . import strategy as strategy_mod
 from . import taskhub as taskhub_mod
 from . import terrain as terrain_mod
 from . import voiceorder as voiceorder_mod
@@ -258,6 +260,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         self._enemy_watch: enemyfront_mod.FrontWatcher | None = None
         self._lessons: lessons_mod.LessonBook | None = None
         self._geo: terrain_mod.GeoData | None = None
+        self._plans: list[dict] = []            # 0.18.0 战役计划（新的在前）
+        self._war_cache: dict = {}              # 存档路径 → (mtime, size, inputs)
+        self._war_last: dict = {}               # 最近一次用过的局势/敌情图/分析
         self._geo_supply: dict = {}
         self._last_game_fp: dict = {}
         self._lessons_used: set[str] = set()
@@ -712,6 +717,269 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         except Exception:  # noqa: BLE001
             return -1
 
+    # ── 0.18.0 薄弱点 / 战役计划 / 战争形势图 ─────────────────
+
+    def _war_tag_names(self) -> dict:
+        """tag → 中文名：先看 watcher 解析存档写的小表（cache/country_names.json），再看资料库那份。"""
+        import json as _json
+        for sub in ("cache", "cache_parse"):
+            try:
+                p = config.data_dir() / sub / "country_names.json"
+                if p.exists():
+                    return dict(_json.loads(p.read_text(encoding="utf-8")).get("map") or {})
+            except Exception:  # noqa: BLE001
+                continue
+        return {}
+
+    def _war_geo(self):
+        return self._ensure_geo()
+
+    def _war_live_inputs(self) -> dict | None:
+        """游戏开着：reader 快照 → 局势 + 敌情图（和敌情图监控同一口径）。拿不到返回 None。"""
+        live = self._live()
+        try:
+            cm = live.control_map(peek_only=True, max_stale=900.0) or {}
+            if not cm.get("ok"):
+                return None
+            hint = self._player_hint() or {}
+            ours_name = str(hint.get("name") or hint.get("tag") or "").strip()
+            if not ours_name:
+                return None
+            try:
+                ig, _d = live.in_game()
+            except Exception:  # noqa: BLE001
+                ig = None
+            if ig is False:
+                return None
+            ctrl_raw = {int(k): int(v) for k, v in (cm.get("prov_ctrl") or {}).items() if v}
+            cn_all = {int(k): str(v) for k, v in (cm.get("names") or {}).items()}
+            rd = getattr(live, "reader", None)
+            if rd is not None and rd.enabled():
+                ubp = rd.units_by_prov(max_age=60.0) or {}
+                cn = rd.country_names() or {}
+                dist = {int(p): {str(cn.get(str(c), cn.get(int(c), f"国{c}"))): int(n) for c, n in (slot or {}).items()}
+                        for p, slot in ubp.items()}
+            else:
+                _age, d = live.peek_dist(max_age=300)
+                a2s = {int(r["addr"]): str(r["short"]) for r in (live.peek_named(max_age=900) or [])
+                       if r.get("addr") and r.get("short")}
+                dist = {int(p): {a2s.get(int(a), f"国@{int(a):#x}"): int(n) for a, n in (slot or {}).items()}
+                        for p, slot in (d or {}).items()}
+            if not dist:
+                return None
+            friend = {str(x) for x in (live._friendly_names() or ()) if x} | {ours_name}
+            ctrl = {p: cn_all.get(c, f"国{c}") for p, c in ctrl_raw.items()}
+            for p in ctrl:
+                if ctrl[p] == ours_name:
+                    friend.add(ctrl[p])
+            sit = situation_mod.from_live(dist, ctrl_raw, cn_all, friend, set(), ours_name,
+                                          vp=None, date_text=str(hint.get("save_date") or ""))
+            adj = live.adjacency() or {}
+            ours = set(sit["ours"])
+            pic = enemyfront_mod.enemy_front(dist, ctrl_raw, cn_all, friend, adj, ours)
+            enemyfront_mod.label_sections(pic, namer=self._place_namer())
+            geo = self._ensure_geo()
+            if geo is not None:
+                for s in pic.get("sections") or []:
+                    for r in s["rows"]:
+                        t = geo.terrain_of(int(r["prov"]))
+                        r["terrain"], r["width"], r["attack_penalty"] = t["name"], t["width"], t["attack_penalty"]
+            return {"sit": sit, "pic": pic, "geo": geo, "supply": self._supply_map(), "adj": adj, "source": "live",
+                    "namer": self._place_namer(), "title_date": ""}
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"战局输入（live）拿不到：{type(exc).__name__}: {exc}")
+            return None
+
+    def _war_save_inputs(self, save_path: str) -> dict | None:
+        """游戏没开：从存档建局势（解析一次约 35 秒，之后按文件 mtime/size 缓存）。"""
+        p = Path(save_path)
+        geo = self._ensure_geo()
+        if geo is None:
+            return None
+        try:
+            key = (int(p.stat().st_mtime), int(p.stat().st_size))
+        except OSError as exc:
+            return {"error": f"存档读不到：{exc}"}
+        cached = self._war_cache.get(str(p))
+        if cached and cached[0] == key:
+            return cached[1]
+        try:
+            adj = self._live().adjacency() or {}
+            sit = situation_mod.from_save(p, {sid: st["provs"] for sid, st in geo.states.items()},
+                                          self._war_tag_names(), log=lambda m: logs.write(config.data_dir(), m))
+            pic = enemyfront_mod.enemy_front(sit["dist"], sit["ctrl"], {}, sit["friend"], adj, set(sit["ours"]))
+            enemyfront_mod.label_sections(pic, namer=self._place_namer())
+            smap = geo.supply_map(geo.capital_state(sit["tag"]), adj, sit["tag"])
+            for s in pic.get("sections") or []:
+                for r in s["rows"]:
+                    t = geo.terrain_of(int(r["prov"]))
+                    r["terrain"], r["width"], r["attack_penalty"] = t["name"], t["width"], t["attack_penalty"]
+            got = {"sit": sit, "pic": pic, "geo": geo, "supply": smap, "adj": adj, "source": "save",
+                   "namer": self._place_namer(), "save": str(p), "title_date": situation_mod.date_cn(sit["date"])}
+            self._war_cache[str(p)] = (key, got)
+            return got
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"存档建不了局势：{type(exc).__name__}: {exc}"}
+
+    def _war_inputs(self, save: str = "") -> dict | None:
+        """live 优先；游戏没开（或指定了存档）就从存档来。"""
+        if not save:
+            got = self._war_live_inputs()
+            if got is not None:
+                return got
+            save = ""
+            try:
+                w = self._watcher
+                ws = (w.status() if w is not None else {}) or {}
+                save = str(ws.get("save_file") or "")
+            except Exception:  # noqa: BLE001
+                save = ""
+            if not save:
+                try:
+                    from . import config as _cfg
+                    for d in _cfg.detect_save_dirs():
+                        latest = _cfg.find_latest_save(d)
+                        if latest:
+                            save = str(latest)
+                            break
+                except Exception:  # noqa: BLE001
+                    save = ""
+            if not save:
+                return {"error": "游戏没开，也找不到存档。"}
+        return self._war_save_inputs(save)
+
+    def _war_analyze(self, inputs: dict, enemy: str = "") -> tuple[dict, dict]:
+        """薄弱点分析；enemy 非空时只看那一国的段（钉住段仍按整条前线算）。"""
+        sit, pic = inputs["sit"], inputs["pic"]
+        an = strategy_mod.analyze(sit, pic, inputs["geo"], inputs["supply"], inputs["adj"], namer=inputs["namer"])
+        pic2 = pic
+        if enemy:
+            secs = [s for s in pic.get("sections") or [] if enemy in (s.get("name") or "") or enemy == s.get("country")
+                    or enemy in (s.get("countries") or [])]
+            if secs:
+                pic2 = dict(pic, sections=secs)
+        return an, pic2
+
+    def _weak_points_line(self, limit: int = 3) -> str:
+        """给叫她/拟令用的一行：「薄弱点：A【主攻候选】…；B…」——拿不到就空串，不报错。"""
+        try:
+            inputs = self._war_inputs()
+            if not inputs or inputs.get("error"):
+                return ""
+            an, _pic = self._war_analyze(inputs)
+            self._war_last = dict(inputs, analysis=an)
+            cands = [x for x in an["spots"] if x["verdict"] == "主攻候选"][:limit]
+            if not cands:
+                return "薄弱点：这一刻没有明显的主攻候选（敌军都不薄）。"
+            return "薄弱点：" + "；".join(f"{x['name']}（{x['country']}，敌 {x['enemy']}/我 {x['facing']}，{x['terrain']}）" for x in cands) + \
+                "。要打就调 hoi4_war_plan 出计划（战术行动你直接打、事后报；战役先出图给主人看，⚠/合围必给主人看）。"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _war_render(self, inputs: dict, pic: dict, an: dict, plan: dict, title: str, subtitle: str, focus: list) -> dict | None:
+        geo = inputs.get("geo")
+        gd = self._game_dir()
+        if not gd or geo is None:
+            return None
+        try:
+            bmp = Path(gd) / "map" / "provinces.bmp"
+            defn = Path(gd) / "map" / "definition.csv"
+            if not bmp.exists() or not defn.exists():
+                return None
+            from . import warmap as warmap_mod  # 画图要 numpy/Pillow（宿主自带）：用到才导入，缺了只影响出图
+            base = warmap_mod.load_base(bmp, defn, config.data_dir() / "cache", log=lambda m: logs.write(config.data_dir(), m))
+            stamp = int(time.time())
+            plans_dir = config.data_dir() / "plans"
+            plans_dir.mkdir(parents=True, exist_ok=True)
+            png = plans_dir / f"plan_{stamp}.png"
+            sit = inputs["sit"]
+            foot = (f"数据：{'存档 ' + inputs.get('title_date', '') if inputs.get('source') == 'save' else '实时敌情图 ' + time.strftime('%m-%d %H:%M')}"
+                    f" · 敌 {pic.get('enemy_total', 0)} 师 / 我 {pic.get('facing_total', 0)} 师 · 地形/补给为静态估算")
+            info = warmap_mod.render(sit, base, plan, pic, an, geo, title=title, subtitle=subtitle, footnote=foot,
+                                     out_path=png, focus=focus)
+            try:
+                from PIL import Image as _Im
+                jpg = plans_dir / f"plan_{stamp}.jpg"
+                _Im.open(png).convert("RGB").save(jpg, "JPEG", quality=86)
+            except Exception:  # noqa: BLE001
+                jpg = None
+            return {"png": str(png), "jpg": str(jpg) if jpg else None, "stamp": stamp, **info}
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"形势图画不出来：{type(exc).__name__}: {exc}")
+            return {"error": f"形势图画不出来：{type(exc).__name__}: {exc}"}
+
+    def _war_record(self, rec: dict) -> None:
+        self._plans.insert(0, rec)
+        self._plans = self._plans[:20]
+
+    def _open_latest_plan(self) -> None:
+        rec = next((x for x in self._plans if x.get("png")), None)
+        if rec is None:
+            rec = self._plan_from_disk()
+        if not rec or not rec.get("png") or not Path(rec["png"]).exists():
+            self._hub.sys("还没有计划图：先让她出一份（面板「战略计划图」或调 hoi4_war_plan）。") if self._hub else None
+            return
+        try:
+            os.startfile(rec["png"])           # noqa: S606 系统看图器，置顶看一眼就关
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"计划图打不开：{type(exc).__name__}: {exc}")
+
+    def _plan_from_disk(self) -> dict | None:
+        try:
+            files = sorted((config.data_dir() / "plans").glob("plan_*.json"), reverse=True)
+            if not files:
+                return None
+            import json as _json
+            rec = _json.loads(files[0].read_text(encoding="utf-8"))
+            self._plans = [rec] + [x for x in self._plans if x.get("stamp") != rec.get("stamp")]
+            return rec
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _war_resolve_effort(self, an: dict, pic: dict, me: str) -> int:
+        """她说的主攻格：省号 / 地名（克拉科夫）/ 段名（扎奥尔杰段）→ 接壤敌省的省号；对不上返回 0。"""
+        me = str(me or "").strip()
+        if not me:
+            return 0
+        rows_all = {int(r["prov"]) for s in pic.get("sections") or [] for r in s["rows"]}
+        if me.isdigit():
+            return int(me) if int(me) in rows_all else 0
+        spots = an["spots"]
+        hit = next((x for x in spots if x["name"] == me), None)
+        if hit:
+            return int(hit["prov"])
+        hit = next((x for x in spots if me in x["name"] or x["name"] in me), None)
+        if hit:
+            return int(hit["prov"])
+        for s in pic.get("sections") or []:
+            if me in (s.get("name") or "") or me == s.get("country"):
+                rows = {int(r["prov"]) for r in s["rows"]}
+                cand = next((x for x in spots if int(x["prov"]) in rows and x["verdict"] == "主攻候选"), None) \
+                    or next((x for x in spots if int(x["prov"]) in rows and x["verdict"] == "可打"), None)
+                if cand:
+                    return int(cand["prov"])
+        return 0
+
+    def _war_pockets(self, inputs: dict, pic: dict, salients: list) -> dict:
+        """序号 → {meet, meet_name, pocket_divs, hops}；会合不了的不记。"""
+        out = {}
+        for i, x in enumerate(salients):
+            try:
+                pl = strategy_mod.plan_encirclement(inputs["sit"], pic, inputs["geo"], inputs["adj"], x)
+            except Exception:  # noqa: BLE001
+                pl = None
+            if pl and pl.get("ok"):
+                namer = inputs["namer"]
+                out[i] = {"meet": pl["meet"], "pocket_divs": pl["pocket_divs"], "hops": pl["meet_hops"],
+                         "meet_name": (namer(pl["meet"]) if namer else f"省{pl['meet']}")}
+        return out
+
+    def _war_plan_text(self, an: dict, plan: dict, inputs: dict) -> str:
+        namer = inputs["namer"]
+        head = strategy_mod.format_plan(plan, namer)
+        cands = "；".join(f"{x['name']}（{x['country']}，敌 {x['enemy']}/我 {x['facing']}，{x['terrain']}）" for x in (plan.get("candidates") or [])[:3])
+        return head + (f"\n其它主攻候选：{cands}。" if cands else "")
+
     def _voice_context(self) -> str:
         """给她拟令用的军情：玩家国、日期、兵力架构（存档里的集团军群/集团军名单）。只拿现成缓存。"""
         lines: list[str] = []
@@ -739,6 +1007,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         lessons_txt = self._lessons_context()
         if lessons_txt:
             lines.append(lessons_txt)
+        weak = self._weak_points_line()
+        if weak:
+            lines.append(weak)
         return "\n".join(lines)
 
     def _voice_brain(self, text: str) -> list[dict]:
@@ -1118,7 +1389,11 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             self._ptt._on_turn = hub.on_turn
         hub.start()
         self._hub = hub
-        logs.write(data_dir, "命令窗/任务窗已启动（F11 锁定穿过鼠标，F9 开关任务窗；任务完成会叫她）")
+        try:
+            hub.chat.add_hotkey(str(cfg.get("hud_plan_key", "F10")), self._open_latest_plan)
+        except Exception as exc:  # noqa: BLE001
+            logs.write(data_dir, f"计划图热键没登记上：{type(exc).__name__}: {exc}")
+        logs.write(data_dir, "命令窗/任务窗已启动（F11 锁定穿过鼠标，F9 开关任务窗，F10 弹出计划图；任务完成会叫她）")
         try:
             self._ensure_enemy_watch()
         except Exception as exc:  # noqa: BLE001 敌情监控起不来不影响别的
@@ -7154,6 +7429,178 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "hint": "原样转发。估算 ≤2 的省部队多了会断补；敌国的省只算了本国补给站，打下后要等铁路转换（10 天）才能用它们的；铁路瓶颈让用户升铁路或机动化。",
                 "meta": {"avg": d["avg"], "min": d["min"], "dark": d["dark"], "rows": d["rows"][:40],
                          "hubs": [{"prov": h, **v} for h, v in hubs[:40]]}}
+
+    @llm_tool(
+        name="hoi4_war_plan",
+        description=(
+            "**看薄弱点、定战役计划、出战争形势图**。第一步不填 main_effort：返回薄弱点（主攻候选/可打/围而不打/钉住/危险，"
+            "带理由）、敌军突出部（能不能包饺子）和建议；第二步填 main_effort=省号 或 'auto'（按建议）出计划："
+            "推进轴线、两阶段、钉住段与留守师数、第二梯队、后路/补给风险、规模。"
+            "type=encircle 合围（包饺子：两钳 + 捏口 + 被围敌军数）。规模规则：战术行动你自己打、事后报一句；"
+            "战役先出形势图给主人看、点头再打；轴线有 ⚠ 或要合围一律给主人看。"
+            "enemy=国名只看那国；save=存档路径（游戏没开也能出图，解析约 35 秒）；render=false 不画图。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "enemy": {"type": "string", "description": "目标国名，如「波兰」；空 = 全线"},
+                "main_effort": {"type": "string", "description": "主攻格的省号（第一步返回里的 prov）；'auto' = 按建议；空 = 只看薄弱点"},
+                "objective": {"type": "string", "description": "目标省号（可空，自动找胜利点/补给站）"},
+                "type": {"type": "string", "description": "auto / advance（推进）/ encircle（合围）"},
+                "salient": {"type": "integer", "description": "合围第几个突出部（第一步返回的 salients 序号，从 0 起）"},
+                "save": {"type": "string", "description": "存档路径；空 = 游戏开着用实时，没开用最近一份"},
+                "render": {"type": "boolean", "description": "要不要画形势图（默认 true）"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_war_plan(self, *, enemy: str = "", main_effort: str = "", objective: str = "",
+                            type: str = "auto", salient: int = 0, save: str = "", render: bool = True):
+        inputs = await asyncio.to_thread(self._war_inputs, _s(save).strip())
+        if not inputs or inputs.get("error"):
+            return {"ok": False, "display": (inputs or {}).get("error") or "拿不到战局。", "hint": "原样转发。"}
+        if not (inputs["pic"].get("sections") or []):
+            return {"ok": False, "display": "现在没有接壤的敌军（没在打仗，或者前线是空的）。", "hint": "原样转发。"}
+        en = _s(enemy).strip()
+        an, pic = await asyncio.to_thread(self._war_analyze, inputs, en)
+        namer = inputs["namer"]
+        self._war_last = dict(inputs, analysis=an, pic=pic)
+        want = _s(type).strip().lower() or "auto"
+        me = _s(main_effort).strip()
+        # 突出部（包饺子候选）
+        salients = await asyncio.to_thread(strategy_mod.find_salients, inputs["sit"], pic, inputs["geo"], inputs["adj"])
+        # 每个突出部先算一遍能不能真捏出口袋（后方连通的"突出部"包了也是白跑）
+        pockets = await asyncio.to_thread(self._war_pockets, inputs, pic, salients[:3])
+        sal_lines = []
+        for i, x in enumerate(salients[:3]):
+            pd = pockets.get(i)
+            tag = (f"捏口 {pd['meet_name']}，能围 {pd['pocket_divs']} 师，两钳 {pd['hops'][0]}/{pd['hops'][1]} 格"
+                   if pd else "捏不出口袋（它和后方是连通的）")
+            sal_lines.append(f"{i}: 敌 {x['divs']} 师 / {x['size']} 省，两肩 {namer(x['shoulders'][0]) if namer else x['shoulders'][0]}、"
+                             f"{namer(x['shoulders'][1]) if namer else x['shoulders'][1]}（肩上敌 {[r.get('enemy') for r in x['shoulder_rows']]}），"
+                             f"国 {'、'.join(x['countries'])}——{tag}")
+        if not me:
+            scoped_secs = [s for s in pic.get("sections") or [] if s.get("country") == en or en in (s.get("name") or "")]
+            scoped_provs = {int(r["prov"]) for s in scoped_secs for r in s["rows"]}
+
+            def in_scope(x) -> bool:
+                if not en:
+                    return True
+                if x.get("country") == en:
+                    return True
+                p = x.get("prov")
+                if p is not None and int(p) in scoped_provs:
+                    return True
+                return any(x.get("name") and x.get("name") == s.get("name") for s in scoped_secs)
+
+            spots = [x for x in an["spots"] if in_scope(x)][:10]
+            txt = strategy_mod.format_analysis({**an, "spots": spots, "sections": [s for s in an["sections"] if in_scope(s)]}, namer, max_rows=8)
+            if sal_lines:
+                txt += "\n敌军突出部（能包饺子的）：\n  " + "\n  ".join(sal_lines)
+            txt += "\n下一步：填 main_effort=省号（或 auto）出计划；想合围就 type=encircle & salient=序号。"
+            return {"ok": True, "display": txt, "hint": "原样转发要点。",
+                    "meta": {"spots": spots, "salients": salients[:3], "sections": an["sections"],
+                             "date": inputs["sit"].get("date"), "source": inputs["source"]}}
+        plan = None
+        if want == "encircle" or (want == "auto" and me.lower() == "auto" and salients and salients[0]["divs"] >= 8
+                                  and all(int(r.get("enemy") or 0) <= 2 for r in salients[0]["shoulder_rows"])):
+            idx = max(0, min(int(salient or 0), len(salients) - 1)) if salients else -1
+            if idx >= 0:
+                plan = await asyncio.to_thread(strategy_mod.plan_encirclement, inputs["sit"], pic, inputs["geo"], inputs["adj"], salients[idx])
+                if plan and int(plan.get("pocket_divs") or 0) < 3:
+                    return {"ok": False, "display": f"包饺子包不住：在 {namer(plan['meet']) if namer else plan['meet']} 捏口只能围住 "
+                            f"{plan.get('pocket_divs')} 个敌军师——这个突出部和它后方是连通的，两钳跑了也是白跑。改用推进（type=advance）。",
+                            "hint": "原样转发。", "meta": {"salients": salients[:3], "pockets": pockets}}
+        if plan is None:
+            if me.lower() == "auto":
+                pool = [x for x in an["spots"] if x["verdict"] == "主攻候选"
+                        and (not en or x["country"] == en or any(en in (s.get("name") or "") for s in pic.get("sections") or []))]
+                if not pool:
+                    pool = [x for x in an["spots"] if x["verdict"] in ("主攻候选", "可打")
+                            and (not en or x["country"] == en or any(en in (s.get("name") or "") for s in pic.get("sections") or []))]
+                if not pool:
+                    return {"ok": False, "display": f"对 {en or '敌军'} 没有可打的主攻候选。", "hint": "原样转发。"}
+                start = int(pool[0]["prov"])
+            else:
+                start = self._war_resolve_effort(an, pic, me)
+                if not start:
+                    sample = "、".join(f"{x['name']}（省{x['prov']}）" for x in an["spots"][:6])
+                    return {"ok": False, "display": f"没找到主攻格「{me}」。可用的：{sample}；或填 auto。", "hint": "原样转发。"}
+            obj = int(objective) if _s(objective).strip().isdigit() else None
+            plan = await asyncio.to_thread(strategy_mod.plan_campaign, inputs["sit"], pic, inputs["geo"], inputs["supply"],
+                                           inputs["adj"], start, obj, namer)
+        text = self._war_plan_text(an, plan, inputs)
+        rec = {"stamp": int(time.time()), "text": text, "scale": plan.get("scale"), "show_master": plan.get("show_master"),
+               "type": plan.get("type"), "enemy": en or "", "source": inputs["source"], "date": inputs["sit"].get("date"),
+               "ok": bool(plan.get("ok"))}
+        if render and plan.get("ok"):
+            focus = sorted({int(r["prov"]) for s in pic.get("sections") or [] for r in s["rows"]}
+                           | set((plan.get("axis") or {}).get("path") or [])
+                           | set(plan.get("pocket_provs") or []) | set(plan.get("pincer_a") or []) | set(plan.get("pincer_b") or []))
+            title = f"{en or '全线'}战争形势图 · {inputs.get('title_date') or time.strftime('%m-%d %H:%M')} · 参谋部拟"
+            sub = ("包饺子 · " if plan.get("type") == "encircle" else "") + \
+                  f"{plan.get('scale')} · " + ("先给主人看" if plan.get("show_master") else "她自己打、事后报") + \
+                  f" · 敌 {pic.get('enemy_total', 0)} 师 / 我 {pic.get('facing_total', 0)} 师"
+            info = await asyncio.to_thread(self._war_render, inputs, pic, an, plan, title, sub, focus)
+            if info and not info.get("error"):
+                rec.update(info)
+                try:
+                    import json as _json
+                    (config.data_dir() / "plans" / f"plan_{rec['stamp']}.json").write_text(
+                        _json.dumps({k: v for k, v in rec.items() if k != "text"} | {"text": text}, ensure_ascii=False), encoding="utf-8")
+                except Exception:  # noqa: BLE001
+                    pass
+        self._war_record(rec)
+        where = f"\n形势图：{rec['png']}（面板「战略计划图」可看，F10 弹出）" if rec.get("png") else ""
+        return {"ok": True, "display": text + where,
+                "hint": "原样转发要点。" + ("战役：先给主人看，点头再打。" if plan.get("show_master") else "战术行动：你可以直接下令。"),
+                "meta": {"plan": plan, "scale": plan.get("scale"), "show_master": plan.get("show_master"),
+                         "png": rec.get("png"), "stamp": rec.get("stamp"), "salients": salients[:3]}}
+
+    @plugin_entry(
+        id="panel_war_plan_latest",
+        name="最近的战役计划",
+        description="给面板用：最近一份计划（文字 + 形势图，带图时才回 base64）。",
+        input_schema={"type": "object", "properties": {"with_image": {"type": "boolean"}, "stamp": {"type": "integer"}},
+                      "additionalProperties": False},
+    )
+    async def entry_war_plan_latest(self, with_image=False, stamp=0, **_):
+        rec = self._plans[0] if self._plans else await asyncio.to_thread(self._plan_from_disk)
+        if not rec:
+            return Ok({"ok": True, "plan": None})
+        out = {k: v for k, v in rec.items() if k not in ("jpg_b64",)}
+        if with_image and int(stamp or 0) != int(rec.get("stamp") or 0):
+            jpg = rec.get("jpg") or rec.get("png")
+            try:
+                import base64 as _b64
+                data = Path(jpg).read_bytes()
+                mime = "image/jpeg" if str(jpg).endswith(".jpg") else "image/png"
+                out["image"] = f"data:{mime};base64," + _b64.b64encode(data).decode("ascii")
+            except Exception as exc:  # noqa: BLE001
+                out["image_error"] = f"{type(exc).__name__}: {exc}"
+        return Ok(out)
+
+    @plugin_entry(
+        id="panel_war_plan_open",
+        name="打开计划图",
+        description="给面板用：用系统看图器打开最近的计划图。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_war_plan_open(self, **_):
+        await asyncio.to_thread(self._open_latest_plan)
+        return Ok({"ok": True})
+
+    @plugin_entry(
+        id="panel_war_plan_make",
+        name="出一张计划图",
+        description="给面板用：按建议自动选主攻/合围，出一份计划和形势图。",
+        input_schema={"type": "object", "properties": {"enemy": {"type": "string"}, "save": {"type": "string"}},
+                      "additionalProperties": False},
+    )
+    async def entry_war_plan_make(self, enemy="", save="", **_):
+        r = await self.hoi4_war_plan(enemy=_s(enemy), main_effort="auto", save=_s(save), render=True)
+        return Ok({"ok": bool(r.get("ok")), "display": r.get("display"), "meta": r.get("meta"),
+                   "stamp": (r.get("meta") or {}).get("stamp")})
 
     @llm_tool(
         name="hoi4_terrain",

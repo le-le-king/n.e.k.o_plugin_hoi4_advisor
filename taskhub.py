@@ -325,8 +325,13 @@ class TaskHub:
                                                  if self._p._enemy_watch is not None else None)
             text = (f"【参谋部通报·不是玩家】这轮拿下：{got}"
                     + (f"，这些省现在有我方 {here} 个师" if here else "")
-                    + f"。{enemy}。未完成的命令还有 {s['running']} 条（hoi4_tasks 查看）。"
-                    "腾出来的师往纵深推、还是增援还在打的地方，请下令。")
+                     + f"。{enemy}。未完成的命令还有 {s['running']} 条（hoi4_tasks 查看）。")
+            # 0.18.0：带上薄弱点——她拿这个决定往哪推（战术行动直接打，战役先出图）
+            try:
+                weak = self._p._weak_points_line()
+            except Exception:  # noqa: BLE001
+                weak = ""
+            text += weak + "腾出来的师往纵深推、还是增援还在打的地方，请下令。"
         else:
             note = t.note or "完成了"
             text = (f"【参谋部通报·不是玩家】{kind_cn}「{t.title}」{note}。"

@@ -302,7 +302,7 @@ class FrontWatch:
         if rear:
             lines.append("后方不接敌：" + "、".join(
                 f"{self._label(p)}×{n}" for p, n in rear.items()))
-        lines.append("（这是事实清单：没有建议、没有排序、没有分数）")
+        lines.append("（这是事实清单：没有建议、没有排序、没有分数；要看薄弱点和战役计划就调 hoi4_war_plan）")
         return "\n".join(lines)
 
     # ── 汇报 ──────────────────────────────────

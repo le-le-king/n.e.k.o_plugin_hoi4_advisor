@@ -26,6 +26,13 @@ DEPTH = 3            # 敌人纵深往里数几格
 WATCH_INTERVAL = 5.0  # 每隔几秒比对一次
 
 
+def _safe_int_name(names: dict, c) -> str:
+    try:
+        return names.get(int(c))
+    except (TypeError, ValueError):
+        return None
+
+
 def enemy_front(dist: dict, ctrl: dict, names: dict, friend: set[str], adj: dict,
                 ours: set[int], depth: int = DEPTH) -> dict:
     """一张敌情图。
@@ -41,7 +48,9 @@ def enemy_front(dist: dict, ctrl: dict, names: dict, friend: set[str], adj: dict
         c = ctrl.get(int(p))
         if c is None:
             return ""
-        return str(names.get(int(c)) or names.get(str(c)) or f"国{c}")
+        if isinstance(c, str) and not c.lstrip("-").isdigit():
+            return c                      # 调用方给的是显示名（存档局势 / dist_by_name）
+        return str(names.get(c) or names.get(str(c)) or (_safe_int_name(names, c)) or f"国{c}")
 
     def is_friend_prov(p: int) -> bool:
         nm = owner_name(p)

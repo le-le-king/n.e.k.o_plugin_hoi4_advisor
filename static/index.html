@@ -686,7 +686,8 @@ button.small { padding: 4px 10px; font-size: 12px; }
     current: '',
     modsAll: [],      // 全量 mod 清单（含启动器没启用的），给勾选用
     skipped: [],      // 启用了但读不进来的 mod（要如实显示）
-    parsed: null,     // 选中存档的解析结果（玩家/日期/师数/编制）
+    planStamp: 0,     // 0.18.0 最近一张计划图的 stamp（一样就不重新拉图）
+  parsed: null,     // 选中存档的解析结果（玩家/日期/师数/编制）
     dirSummary: '',   // 存档目录的构成，显示在列表标题上
     ddOpen: false,    // 存档下拉展不展开
     filter: '',       // 下拉里的过滤词
@@ -1042,11 +1043,56 @@ button.small { padding: 4px 10px; font-size: 12px; }
   }
 
   // ── 事件绑定 ──────────────────────────
+  // ── 0.18.0 战略计划图：她看薄弱点、定计划、出形势图 ──
+  async function loadPlan(force) {
+    try {
+      var r = await call('panel_war_plan_latest', { with_image: true, stamp: force ? 0 : (S.planStamp || 0) });
+      var note = $('plan-note'), pre = $('plan-text'), wrap = $('plan-img-wrap'), img = $('plan-img');
+      if (!r || !r.plan) {
+        if (note) { note.className = 'note'; note.textContent = '还没有计划图。点「出一张计划图」（游戏没开就用最近的存档，解析约 35 秒），或者跟她说「给我出个计划」。'; }
+        if (pre) pre.style.display = 'none';
+        if (wrap) wrap.style.display = 'none';
+        return;
+      }
+      var pl = r.plan;
+      S.planStamp = pl.stamp || 0;
+      if (note) {
+        note.className = 'note ' + (pl.show_master ? 'warn' : 'ok');
+        note.textContent = (pl.type === 'encircle' ? '包饺子 · ' : '') + (pl.scale || '') + ' · ' +
+          (pl.show_master ? '先给主人看，点头再打' : '她自己打、事后报') + (pl.date ? ' · ' + pl.date : '') +
+          (r.image_error ? ' · 图读不到：' + r.image_error : '');
+      }
+      if (pre) { pre.textContent = pl.text || ''; pre.style.display = pl.text ? 'block' : 'none'; }
+      if (r.image && img) { img.src = r.image; if (wrap) wrap.style.display = 'block'; }
+    } catch (e) { /* 计划卡问不到不影响别的 */ }
+  }
+  function bindPlan() {
+    var mk = $('plan-make'), op = $('plan-open');
+    if (mk) mk.onclick = async function () {
+      var note = $('plan-note');
+      mk.disabled = true;
+      if (note) { note.className = 'note'; note.textContent = '正在看薄弱点、定计划、画图…（用存档的话要 35 秒左右解析）'; }
+      try {
+        var enemy = (($('plan-enemy') && $('plan-enemy').value) || '').trim();
+        var r = await call('panel_war_plan_make', { enemy: enemy });
+        S.planStamp = 0;
+        if (!r || r.ok === false) { if (note) { note.className = 'note err'; note.textContent = (r && r.display) || '没出成'; } }
+        else if (note) { note.className = 'note ok'; note.textContent = '出来了，见下图。'; }
+      } catch (e) { if (note) { note.className = 'note err'; note.textContent = '没出成：' + e.message; } }
+      mk.disabled = false;
+      loadPlan(true);
+    };
+    if (op) op.onclick = async function () {
+      try { await call('panel_war_plan_open', {}); } catch (e) { toast('打不开：' + e.message, 'err'); }
+    };
+  }
+
   // ── 游戏视图（0.15.2）：接管师表 + 画前线 ─────────
   async function loadGameView() {
     var info = $('s6-info');
     var err = $('s6-err');
     var box = $('s6-table');
+    loadPlan(false);
     if (info) info.textContent = '读取中…';
     if (err) { err.className = 'note hidden'; err.textContent = ''; }
     var r = await call('game_view', {});
@@ -1141,6 +1187,7 @@ button.small { padding: 4px 10px; font-size: 12px; }
   }
 
   function bind() {
+    bindPlan();
     $('s1-rescan').onclick = function () { go(1); loadSnapshot().catch(function (e) { toast(e.message, 'err'); }); };
     $('s1-manual').onclick = function () {
       // 不能用 prompt()：面板在 sandboxed iframe 里，浏览器直接吞掉弹窗，看着就像"没反应"
