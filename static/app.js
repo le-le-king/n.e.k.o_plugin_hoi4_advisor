@@ -473,8 +473,14 @@
       // 0.17.4：第二阶段不只靠 pollStart 那一条线。插件重载、快照失败都会把 pollStart 卡死，
       // 表现是总进度条停在 50%「存档接上，接着连游戏」——这里每 2 秒的轮询也推进度条。
       if (S.startup && S.startup.ready && !S.startup.running && !PHASE2_DONE) {
-        renderStartPhase2(rd);
-        if (rd.ready) finishStartPhase2(rd, S.startup.save_label, false);
+        // 0.17.11：进度条只在点了「启动游戏」之后才动（用户 12-08：解析存档时启动进度条会动）。
+        // 重载恢复出来的「就绪」直接到位；还没就绪只刷右上角角标和一句提示，不推条
+        if (rd.ready) {
+          finishStartPhase2(rd, S.startup.save_label, false);
+        } else {
+          $('s0-note').className = 'note';
+          $('s0-note').textContent = '这局上次启动过了，连游戏还在加载（' + (rd.summary || '加载中') + '）——看右上角角标；要重跑一遍就点「启动游戏」。';
+        }
       } else if (S.startup && S.startup.running && !S.startup.ready) {
         // 启动流程还在跑时，连游戏那几步也可能已经完成了（游戏早开着）——清单跟着刷新
         renderChecklist(S.startup, rd);

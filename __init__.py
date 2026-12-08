@@ -763,6 +763,15 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             # 她说「苏军压上来了」——其实什么都没发生。不知道玩的是哪国就不算，等知道了再算第一张。
             if not ours_name:
                 return None
+            # 12-08 用户：「敌情图按启动游戏算」——这局在面板上点过「启动游戏」并成功了才开始算，
+            # 那之后的第一张是基线（之前只按"知道玩哪国 + 进了档"算，启动前也会偷偷算一张）
+            try:
+                from . import panel as _panel_mod
+                _st = _panel_mod.startup_progress()
+                if not (_st.get("ready") and _st.get("same_game", True)):
+                    return None
+            except Exception:  # noqa: BLE001 面板模块问不到就不拦（单测/离线）
+                pass
             try:
                 ig, _igd = live.in_game()
             except Exception:  # noqa: BLE001
