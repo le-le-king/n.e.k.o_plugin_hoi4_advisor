@@ -1,3 +1,9 @@
+0.17.10 地形图 + 补给图（2026-12-08）
+
+- terrain.py：解析 definition.csv（地形）、railways.txt（铁路图）、supply_nodes.txt、history/states（基建/胜利点/本地补给/海军基地/归属）、history/countries（首都州→省）、supplyareas；缓存 geo_cache.json.gz
+- hoi4_terrain / hoi4_supply 工具；敌情图每格带地形宽度、每段带地形汇总与补给估算，段按敌军最多的国家命名；进攻回话带地形
+- 用例：解析器、首都州→省、铁路瓶颈与本国过滤、暗省、地形汇总
+
 0.17.9 技能库 + 打仗教科书（2026-12-06 夜）
 
 - lessons.py：记「不能再犯 / 可以照干」，相近合并、带局指纹与国家；hoi4_lessons 工具；注入拟令/叫她；令成功记派上用场；游戏退出后复盘一次
