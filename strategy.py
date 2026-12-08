@@ -321,9 +321,11 @@ def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, mai
     near_rows = _border_within(pic, adj, int(main_effort), 2)
     committed = sum(int(r["facing"]) for s2 in (pic.get("sections") or []) for r in s2["rows"] if int(r["prov"]) in near_rows)
     second = math.ceil(committed * 0.3)
+    # 只钉**交战中**的段；没交战的国家（中立/盟友）不进计划（12-09 用户：图上怎么有针对盟友的作战计划）
     pins = [{"name": s["name"], "country": s["country"], "hold": max(s["hold"], math.ceil(s["enemy"] * 0.8)),
              "enemy": s["enemy"], "kind": s["kind"]}
-            for s in an["sections"] if sec is None or s["name"] != sec["name"]]
+            for s in an["sections"] if (sec is None or s["name"] != sec["name"]) and s["kind"] != "未交战"]
+    neutral = [s["name"] for s in an["sections"] if s["kind"] == "未交战"]
     scale = "战术行动"
     reasons = []
     if h >= 3 or axis["vp"] or axis["is_hub"] or risks["cut_off_risk"] or plan_type == "encircle" \
@@ -343,7 +345,7 @@ def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, mai
     return {"ok": True, "type": plan_type, "scale": scale, "show_master": show_master,
             "scale_why": "；".join(reasons) or "单一方向、目标近、没有后路风险",
             "main_effort": int(main_effort), "axis": axis, "phase1": phase1, "phase2": phase2,
-            "committed": committed, "second_echelon": second, "pins": pins, "risks": risks,
+            "committed": committed, "second_echelon": second, "pins": pins, "neutral": neutral, "risks": risks,
             "candidates": an["candidates"]}
 
 
@@ -522,6 +524,8 @@ def format_plan(pl: dict, namer=None) -> str:
     for pin in pl.get("pins") or []:
         if pin["hold"]:
             lines.append(f"  钉住：{pin['name']}（{pin['kind']}，敌 {pin['enemy']}）留 {pin['hold']} 个师，只画前线不进攻。")
+    if pl.get("neutral"):
+        lines.append("  未交战（不动）：" + "、".join(pl["neutral"][:4]))
     rk = pl.get("risks") or {}
     if rk.get("dark"):
         lines.append("  ⚠ 补给暗区（打进这里会断补）：" + "、".join(f"{pn(x['prov'])}（第 {x['hops']} 格，{x['supply']}）" for x in rk["dark"][:4]))

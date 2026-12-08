@@ -1,16 +1,17 @@
-"""战争形势图（0.18.0）：把一份局势 + 一份计划画成历史教科书那种「某某战争形势图」。
+"""战争形势图（0.18.1）：把一份局势 + 一份计划画成历史教科书那种「某某战争形势图」。
 
-用户 12-08：
-> 向主人以战略计划图的形式展示，类似于历史学科上的某某战争形势图一样
+用户 12-09 早看过第一版后的三条：
+> 为什么这个战役图上面有针对盟友的作战计划，而且为什么没有兵力情况，也没有补给，地形情况
 
-画法（Pillow + numpy，宿主自带）：
-- 底图：游戏的 `map/provinces.bmp` 缩到 1800 宽，每个像素按 definition.csv 的颜色查回省号，
-  再按**实际控制者**着色：我方蓝灰、盟友浅蓝灰、敌国浅红、未交战米色、海淡蓝；省界细线；**前线一条粗线**。
-- 符号：敌军红菱形「7」、我军蓝方块「4」，画在接壤省的重心上；薄弱点红色虚线圈。
-- 箭头：阶段一实心蓝箭头，阶段二虚线；包饺子两钳各一支，捏口点画圈；钉住的段画带短齿的线。
-- 目标星 + 地名；标题栏「德波战争形势图 · 1939年12月1日 · 参谋部拟」；图例；脚注写数据时刻。
+所以一张图上必须有四样东西，缺一样就只是"示意图"：
+- **地形**：非平原的省上底色（森林绿、丘陵/山地褐、沼泽青、城市灰、沙漠黄），山地画 ▲、沼泽画 ≈、城市画 ■；
+- **补给**：铁路（线粗按等级）、补给站（我方蓝方块写吞吐，敌方红圈）、轴线上的补给暗区画红斜纹 + 「暗区」；
+- **兵力**：接壤省的敌军红菱形 / 我军蓝方块（数字写大），一跳内的敌军二线画空心菱形；右侧「兵力」面板按段列敌/我/二线/预备；
+- **计划**：阶段一实心箭头、阶段二虚线、目标星、钉住的段（只钉**交战中**的段）、合围两钳与捏口；右侧「轴线」面板逐省写地形/补给/敌军。
+没交战的国家（中立/盟友）不进计划、不画钉住线。
 
-省重心从缩略图上算（每个省号的像素平均坐标），不依赖别的索引。
+底图：游戏的 `map/provinces.bmp` 原生分辨率 → 按 definition.csv 的颜色查回省号 → 按实际控制者着色 → 裁关注区域 → 缩到 1600 宽；
+省界/前线做成蒙版在缩放后叠上去；其余全是矢量绘制（Pillow，宿主自带；字体微软雅黑）。
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 # 颜色（教科书风：低饱和）
 SEA = (214, 226, 238)
-LAKE = (206, 220, 234)
 OURS = (126, 152, 184)
 ALLY = (176, 196, 216)
 ENEMY = (214, 160, 160)
@@ -38,14 +38,26 @@ WEAK = (200, 40, 40)
 POCKET = (170, 30, 30)
 INK = (40, 36, 32)
 PAPER = (246, 242, 232)
+RAIL = (96, 96, 96)
+HUB_OURS = (30, 70, 130)
+HUB_ENEMY = (160, 40, 40)
+DARK = (190, 60, 60)
+# 地形底色（叠在控制色上，半透明）
+TERRAIN_TINT = {
+    "forest": (96, 140, 92), "jungle": (70, 125, 80), "hills": (168, 146, 104), "mountain": (146, 118, 86),
+    "marsh": (112, 138, 150), "urban": (118, 118, 122), "desert": (226, 206, 150), "lakes": SEA, "ocean": SEA,
+}
+TERRAIN_ALPHA = {"forest": 0.32, "jungle": 0.38, "hills": 0.30, "mountain": 0.42, "marsh": 0.38, "urban": 0.40, "desert": 0.28}
+TERRAIN_GLYPH = {"mountain": "▲", "marsh": "≈", "urban": "■", "hills": "△", "forest": "♣", "jungle": "♣", "desert": "٭"}
+TERRAIN_CN = {"plains": "平原", "forest": "森林", "hills": "丘陵", "mountain": "山地", "marsh": "沼泽", "jungle": "丛林",
+              "desert": "沙漠", "urban": "城市", "lakes": "湖", "ocean": "海", "unknown": "?"}
 
 FONT_CANDIDATES = [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyhbd.ttc"]
 
 
 def _font(size: int, bold: bool = False):
-    for i, fp in enumerate(FONT_CANDIDATES):
-        if bold and i == 0 and Path(FONT_CANDIDATES[2]).exists():
-            fp = FONT_CANDIDATES[2]
+    fp_try = ([FONT_CANDIDATES[2]] if bold else []) + FONT_CANDIDATES
+    for fp in fp_try:
         try:
             return ImageFont.truetype(fp, size)
         except Exception:  # noqa: BLE001
@@ -54,13 +66,13 @@ def _font(size: int, bold: bool = False):
 
 
 class BaseMap:
-    """省位图 → 缩略的省号矩阵 + 重心。按 bmp 的 mtime/大小缓存。"""
+    """省位图 → 原生分辨率的省号矩阵 + 重心。按 bmp 的 mtime/大小缓存。"""
 
     def __init__(self, prov_ids: np.ndarray, x0: int, y0: int, scale: float, centroids: dict, land: np.ndarray) -> None:
         self.ids = prov_ids              # (H, W) 省号，0 = 海/无
-        self.x0, self.y0 = x0, y0        # 裁掉四周空海之后的偏移（缩略图坐标）
-        self.scale = scale               # 原图 → 缩略图
-        self.centroids = centroids       # 省 → (x, y) 缩略图坐标
+        self.x0, self.y0 = x0, y0        # 裁掉四周空海之后的偏移
+        self.scale = scale               # 原图 → 矩阵
+        self.centroids = centroids       # 省 → (x, y) 矩阵坐标
         self.land = land                 # (H, W) bool
 
     @property
@@ -83,7 +95,7 @@ def _palette(defn_path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 def load_base(bmp_path: Path, defn_path: Path, cache_dir: Path, width: int = 0, log=None) -> BaseMap:
-    """width=0 → 原生分辨率（5632 宽），区域裁图才不会被放大糊掉；缓存一份约 3 MB。"""
+    """width=0 → 原生分辨率（5632 宽），区域裁图才不会被放大糊掉；缓存一份约 1–3 MB。"""
     log = log or (lambda m: None)
     cache_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{bmp_path.stat().st_mtime_ns:x}_{bmp_path.stat().st_size:x}_{width}"
@@ -105,11 +117,9 @@ def load_base(bmp_path: Path, defn_path: Path, cache_dir: Path, width: int = 0, 
     arr = np.asarray(small).astype(np.int64)
     key = (arr[..., 0] << 16) | (arr[..., 1] << 8) | arr[..., 2]
     pk, pid = _palette(defn_path)
-    pos = np.searchsorted(pk, key)
-    pos = np.clip(pos, 0, len(pk) - 1)
+    pos = np.clip(np.searchsorted(pk, key), 0, len(pk) - 1)
     ids = np.where(pk[pos] == key, pid[pos], 0).astype(np.int32)
     land = ids > 0
-    # 裁掉空海：只留有省的区域 + 一点边
     ys, xs = np.where(land)
     if len(xs) == 0:
         raise ValueError("provinces.bmp 里一个省都没认出来（definition.csv 对不上？）")
@@ -118,7 +128,6 @@ def load_base(bmp_path: Path, defn_path: Path, cache_dir: Path, width: int = 0, 
     y0, y1 = max(0, int(ys.min()) - m), min(ids.shape[0], int(ys.max()) + m)
     ids = ids[y0:y1, x0:x1]
     land = land[y0:y1, x0:x1]
-    # 重心：每个省号的像素平均坐标
     flat = ids.ravel()
     yy, xx = np.mgrid[0:ids.shape[0], 0:ids.shape[1]]
     cnt = np.bincount(flat)
@@ -192,14 +201,37 @@ def _smooth(pts: list, k: int = 6) -> list:
     return out
 
 
+def _text_w(draw, s: str, font) -> float:
+    try:
+        return float(draw.textlength(s, font=font))
+    except Exception:  # noqa: BLE001
+        return len(s) * font.size * 0.6
+
+
+def _wrap(draw, s: str, font, max_w: float) -> list[str]:
+    """中文按字折行。"""
+    lines, cur = [], ""
+    for ch in str(s or ""):
+        if _text_w(draw, cur + ch, font) > max_w and cur:
+            lines.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        lines.append(cur)
+    return lines
+
+
 def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analysis: dict | None,
            geo, title: str, subtitle: str = "", footnote: str = "", out_path: Path | None = None,
-           focus: list[int] | None = None, width: int = 1600) -> dict:
-    """画一张形势图。`focus`：要画进画面的省（默认：全部接壤省 + 计划轴线），按它们的外接框裁图。"""
+           focus: list[int] | None = None, width: int = 1600, supply: dict | None = None,
+           adj: dict | None = None, side_panel: bool = True, namer=None) -> dict:
+    """画一张形势图。`focus`：要画进画面的省（默认：全部接壤省 + 计划轴线），按它们的外接框裁图。
+    `supply`：geo.supply_map 的结果（我方补给网估算，可空）；`adj`：邻接表（画一跳内的敌军二线用，可空）；
+    `namer`：省号 → 地名。"""
     ids = base.ids
     H, W = ids.shape
-    # ── 上色 ──
-    # ── 每省属于哪边（查表，不逐像素循环）──
+    # ── 控制色 ──
     maxid = int(ids.max()) + 1
     side_arr = np.zeros(maxid, dtype=np.int8)        # 0 none 1 ours 2 ally 3 enemy 4 neutral
     code = {"none": 0, "ours": 1, "ally": 2, "enemy": 3, "neutral": 4}
@@ -207,17 +239,32 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
         if p > 0:
             side_arr[int(p)] = code[_side(sit, int(p))]
     sides = side_arr[ids]
-    palette = np.zeros((5, 3), dtype=np.uint8)
+    palette = np.zeros((5, 3), dtype=np.float32)
     for k, v in code.items():
         palette[v] = {"none": SEA, "ours": OURS, "ally": ALLY, "enemy": ENEMY, "neutral": NEUTRAL}[k]
     canvas = palette[sides]
-    canvas[ids == 0] = SEA
-    # 省界：相邻像素省号不同处
+    # ── 地形底色（半透明叠在控制色上）──
+    terr_arr = np.zeros(maxid, dtype=np.int8)
+    tkeys = ["plains", "forest", "jungle", "hills", "mountain", "marsh", "urban", "desert"]
+    tindex = {k: i + 1 for i, k in enumerate(tkeys)}
+    if geo is not None:
+        for p in np.unique(ids):
+            if p > 0:
+                terr_arr[int(p)] = tindex.get(geo.terrain_of(int(p))["key"], 0)
+    terrs = terr_arr[ids]
+    tint = np.zeros((len(tkeys) + 1, 3), dtype=np.float32)
+    alpha = np.zeros(len(tkeys) + 1, dtype=np.float32)
+    for k, i in tindex.items():
+        if k in TERRAIN_TINT:
+            tint[i] = TERRAIN_TINT[k]
+            alpha[i] = TERRAIN_ALPHA.get(k, 0.3)
+    a = alpha[terrs][..., None]
+    canvas = canvas * (1.0 - a) + tint[terrs] * a
+    # ── 省界 / 前线蒙版 ──
     edge = np.zeros((H, W), dtype=bool)
     edge[:, 1:] |= ids[:, 1:] != ids[:, :-1]
     edge[1:, :] |= ids[1:, :] != ids[:-1, :]
     edge &= (ids > 0)
-    # 前线：我方/盟友的省 挨着 敌方省（膨两格，线粗一点）
     fr = (sides == 1) | (sides == 2)
     en = sides == 3
     front = np.zeros_like(edge)
@@ -228,22 +275,20 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     for _ in range(2):
         front[:, 1:] |= front[:, :-1]
         front[:-1, :] |= front[1:, :]
-    img = Image.fromarray(canvas, "RGB")
+    img = Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8), "RGB")
     edge_img = Image.fromarray((edge * 255).astype(np.uint8), "L")
     front_img = Image.fromarray((front * 255).astype(np.uint8), "L")
-    # ── 裁图：关注区域的外接框 + 边 ──
+    # ── 裁图 ──
     cent = base.centroids
-    pts_all = [cent[p] for p in (focus or []) if p in cent]
-    if not pts_all:
-        pts_all = list(cent.values())
+    rows_all = [int(r["prov"]) for s in (pic or {}).get("sections") or [] for r in s["rows"]]
+    pts_all = [cent[p] for p in (focus or rows_all) if p in cent] or list(cent.values())
     xs = [p[0] for p in pts_all]
     ys = [p[1] for p in pts_all]
     mx = max(40.0, (max(xs) - min(xs)) * 0.25 + 30)
     my = max(40.0, (max(ys) - min(ys)) * 0.25 + 30)
     cx0, cx1 = max(0, int(min(xs) - mx)), min(W, int(max(xs) + mx))
     cy0, cy1 = max(0, int(min(ys) - my)), min(H, int(max(ys) + my))
-    # 16:9 附近
-    aspect = 16 / 9
+    aspect = 16 / 10
     w, h = cx1 - cx0, cy1 - cy0
     if w / max(1, h) < aspect:
         need = int(h * aspect)
@@ -257,7 +302,6 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     sx = width / img.width
     size = (width, max(1, int(round(img.height * sx))))
     img = img.resize(size, Image.LANCZOS)
-    # 省界/前线：蒙版跟着缩，叠在缩小后的图上（线不会被缩没，也不会锯齿）
     arr = np.asarray(img).astype(np.float32)
     em = np.asarray(edge_img.crop((cx0, cy0, cx1, cy1)).resize(size, Image.BILINEAR)).astype(np.float32) / 255.0
     fm = np.asarray(front_img.crop((cx0, cy0, cx1, cy1)).resize(size, Image.BILINEAR)).astype(np.float32) / 255.0
@@ -266,7 +310,10 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     arr = arr * (1 - em) + np.asarray(BORDER, dtype=np.float32) * em
     arr = arr * (1 - fm) + np.asarray(FRONT, dtype=np.float32) * fm
     img = Image.fromarray(arr.astype(np.uint8), "RGB")
-    draw = ImageDraw.Draw(img)
+    PW = 430 if side_panel else 0
+    sheet = Image.new("RGB", (width + PW, img.height), PAPER)
+    sheet.paste(img, (0, 0))
+    draw = ImageDraw.Draw(sheet)
 
     def xy(p: int):
         c = cent.get(int(p))
@@ -274,50 +321,141 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             return None
         return ((c[0] - cx0) * sx, (c[1] - cy0) * sx)
 
-    # ── 包围圈：突出部画红色虚线轮廓（填一层淡红）──
+    def in_crop(p: int) -> bool:
+        q = xy(p)
+        return bool(q) and 0 <= q[0] < width and 0 <= q[1] < img.height
+
+    def pn(p: int) -> str:
+        try:
+            return str(namer(int(p))) if namer else f"省{p}"
+        except Exception:  # noqa: BLE001
+            return f"省{p}"
+
+    def terr(p: int) -> dict:
+        return geo.terrain_of(int(p)) if geo is not None else {"name": "", "key": "", "width": 0, "attack_penalty": 0.0}
+
+    def sup_at(p: int):
+        if not supply:
+            return None
+        v = (supply.get("prov_total") or {}).get(int(p))
+        return float(v) if v is not None else None
+
+    def enemies(p: int) -> int:
+        slot = sit["dist"].get(int(p)) or {}
+        return sum(int(v) for k, v in slot.items() if k not in sit["friend"])
+
+    # ── 铁路（线粗按等级）──
+    rail = getattr(geo, "rail", None) if geo is not None else None
+    if rail:
+        seen = set()
+        for a_, nbrs in rail.items():
+            if not in_crop(a_):
+                continue
+            for b_, lv in nbrs.items():
+                key = (a_, b_) if a_ < b_ else (b_, a_)
+                if key in seen or not in_crop(b_):
+                    continue
+                seen.add(key)
+                draw.line([xy(a_), xy(b_)], fill=RAIL, width=max(1, min(4, int(lv))))
+    # ── 补给站（我方蓝方块写吞吐；敌方红圈）──
+    hubs = getattr(geo, "hubs", None) if geo is not None else None
+    f_hub = _font(12, bold=True)
+    if hubs:
+        hub_thr = (supply or {}).get("hubs") or {}
+        for hp in hubs:
+            if not in_crop(hp):
+                continue
+            q = xy(hp)
+            side = _side(sit, hp)
+            thr = (hub_thr.get(hp) or {}).get("throughput")
+            if side in ("ours", "ally") and thr:
+                draw.rectangle([q[0] - 9, q[1] - 9, q[0] + 9, q[1] + 9], fill=(235, 240, 248), outline=HUB_OURS, width=3)
+                draw.text((q[0], q[1]), str(int(thr)), fill=HUB_OURS, font=f_hub, anchor="mm")
+            elif side == "enemy":
+                draw.ellipse([q[0] - 8, q[1] - 8, q[0] + 8, q[1] + 8], fill=(240, 220, 220), outline=HUB_ENEMY, width=3)
+    # ── 胜利点：小黑点 + 名字（≥10 的写名）──
+    f_vp = _font(12)
+    vp = sit.get("vp") or {}
+    for p, v in vp.items():
+        if v < 5 or not in_crop(p):
+            continue
+        q = xy(p)
+        draw.ellipse([q[0] - 3, q[1] - 3, q[0] + 3, q[1] + 3], fill=(30, 30, 30))
+        if v >= 10 and not (plan and plan.get("axis") and int(plan["axis"].get("target") or 0) == int(p)):
+            draw.text((q[0] + 6, q[1] - 6), f"{pn(p)} {v}", fill=INK, font=f_vp)
+    # ── 地形符号（山地 ▲ / 沼泽 ≈ / 城市 ■）──
+    f_glyph = _font(15, bold=True)
+    if geo is not None:
+        shown = 0
+        for p in np.unique(ids):
+            if p <= 0 or not in_crop(p):
+                continue
+            k = terr(p)["key"]
+            g = TERRAIN_GLYPH.get(k)
+            if g and shown < 140:
+                q = xy(p)
+                col = {"mountain": (70, 50, 30), "marsh": (40, 70, 90), "urban": (40, 40, 40)}.get(k, (60, 80, 60))
+                draw.text((q[0] + 10, q[1] + 8), g, fill=col, font=f_glyph, anchor="mm")
+                shown += 1
+    # ── 包围圈：突出部淡红 ──
     if plan and plan.get("type") == "encircle" and plan.get("pocket_provs"):
         for p in plan["pocket_provs"]:
             q = xy(p)
             if q:
-                draw.ellipse([q[0] - 9, q[1] - 9, q[0] + 9, q[1] + 9], fill=(214, 150, 150))
-    # ── 钉住的段：沿接壤省画一条带短齿的灰线 ──
+                draw.ellipse([q[0] - 10, q[1] - 10, q[0] + 10, q[1] + 10], fill=(214, 150, 150))
+    # ── 钉住的段（只钉交战中的）：带短齿的灰线 ──
     if pic and plan:
-        pin_names = {x["name"] for x in (plan.get("pins") or []) if x.get("hold")}
+        pin_names = {x["name"] for x in (plan.get("pins") or []) if x.get("hold") and x.get("kind") != "未交战"}
         for s in pic.get("sections") or []:
             if s.get("name") in pin_names:
                 pts = [xy(int(r["prov"])) for r in s["rows"]]
                 pts = [p for p in pts if p]
                 if len(pts) >= 2:
                     pts.sort()
-                    _dashed_line(draw, pts, PIN, 4, 10, 6)
-    # ── 符号：敌军红菱形、我军蓝方块 ──
-    f_sym = _font(13, bold=True)
+                    _dashed_line(draw, pts, PIN, 5, 10, 6)
+                    mid = pts[len(pts) // 2]
+                    draw.text((mid[0], mid[1] - 18), "钉住", fill=PIN, font=_font(14, bold=True), anchor="mm")
+    # ── 兵力符号 ──
+    f_sym = _font(16, bold=True)
+    f_sym2 = _font(13, bold=True)
     if pic:
         rows = [r for s in pic.get("sections") or [] for r in s["rows"]]
+        # 二线：接壤省往里一跳的敌军（空心菱形）
+        depth_rows = {}
+        if adj:
+            for r in rows:
+                for nb0 in adj.get(int(r["prov"])) or ():
+                    nb = int(nb0)
+                    if _side(sit, nb) != "enemy" or any(int(x["prov"]) == nb for x in rows):
+                        continue
+                    n = enemies(nb)
+                    if n > 0:
+                        depth_rows[nb] = n
+        for p, n in list(depth_rows.items())[:80]:
+            q = xy(p)
+            if q:
+                x, y = q
+                d = 9
+                draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], outline=(150, 60, 60), fill=(236, 200, 200))
+                draw.text((x, y), str(n), fill=(120, 30, 30), font=f_sym2, anchor="mm")
         rows.sort(key=lambda r: -(int(r["enemy"]) + int(r["facing"])))
         drawn = 0
         for r in rows:
-            if drawn >= 60:
+            if drawn >= 80:
                 break
             q = xy(int(r["prov"]))
             if not q:
                 continue
+            x, y = q
             if int(r["enemy"]) > 0:
-                x, y = q
-                d = 11
-                draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], fill=(190, 60, 60), outline=(120, 20, 20))
+                d = 14
+                draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], fill=(190, 60, 60), outline=(110, 15, 15), width=2)
                 draw.text((x, y), str(r["enemy"]), fill="white", font=f_sym, anchor="mm")
                 drawn += 1
-        for r in rows:
-            if drawn >= 80:
-                break
-            if int(r["facing"]) > 0 and int(r["enemy"]) == 0:
-                q = xy(int(r["prov"]))
-                if q:
-                    x, y = q
-                    draw.rectangle([x - 10, y - 7, x + 10, y + 7], fill=(60, 90, 140), outline=(20, 40, 80))
-                    draw.text((x, y), str(r["facing"]), fill="white", font=f_sym, anchor="mm")
-                    drawn += 1
+            if int(r["facing"]) > 0:
+                draw.rectangle([x + 8, y + 6, x + 38, y + 26], fill=(60, 90, 140), outline=(20, 40, 80), width=2)
+                draw.text((x + 23, y + 16), str(r["facing"]), fill="white", font=f_sym2, anchor="mm")
+                drawn += 1
     # ── 薄弱点圈 ──
     if analysis:
         for sp in analysis.get("spots") or []:
@@ -326,84 +464,194 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             q = xy(int(sp["prov"]))
             if q:
                 x, y = q
-                for a in range(0, 360, 30):
-                    draw.arc([x - 16, y - 16, x + 16, y + 16], a, a + 18, fill=WEAK, width=3)
-    # ── 箭头 ──
-    f_lbl = _font(15, bold=True)
+                for a_ in range(0, 360, 30):
+                    draw.arc([x - 20, y - 20, x + 20, y + 20], a_, a_ + 18, fill=WEAK, width=3)
+    # ── 计划：箭头 / 目标星 / 暗区 ──
+    f_lbl = _font(16, bold=True)
+    axis_rows = []
     if plan and plan.get("ok"):
+        paths = []
         if plan.get("type") == "encircle":
             for key, label in (("pincer_a", "北钳"), ("pincer_b", "南钳")):
                 pts = [xy(p) for p in plan[key]]
                 pts = [p for p in pts if p]
                 if len(pts) >= 2:
                     sm = _smooth(pts)
-                    draw.line(sm, fill=ARROW, width=7, joint="curve")
-                    _arrowhead(draw, sm[-2], sm[-1], ARROW, 22)
-                    draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 14), label, fill=ARROW, font=f_lbl, anchor="mm")
+                    draw.line(sm, fill=ARROW, width=8, joint="curve")
+                    _arrowhead(draw, sm[-2], sm[-1], ARROW, 26)
+                    draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), label, fill=ARROW, font=f_lbl, anchor="mm")
+                    paths.append((label, plan[key]))
             q = xy(int(plan["meet"]))
             if q:
-                draw.ellipse([q[0] - 14, q[1] - 14, q[0] + 14, q[1] + 14], outline=POCKET, width=4)
-                draw.text((q[0], q[1] - 26), f"捏口 · 围 {plan['pocket_divs']} 师", fill=POCKET, font=f_lbl, anchor="mm")
+                draw.ellipse([q[0] - 16, q[1] - 16, q[0] + 16, q[1] + 16], outline=POCKET, width=5)
+                draw.text((q[0], q[1] - 30), f"捏口 · 围 {plan['pocket_divs']} 师", fill=POCKET, font=f_lbl, anchor="mm")
         else:
             p1 = [xy(p) for p in plan["phase1"]]
             p1 = [p for p in p1 if p]
             if len(p1) >= 2:
                 sm = _smooth(p1)
-                draw.line(sm, fill=ARROW, width=7, joint="curve")
-                _arrowhead(draw, sm[-2], sm[-1], ARROW, 22)
-                draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 14), "第一阶段", fill=ARROW, font=f_lbl, anchor="mm")
+                draw.line(sm, fill=ARROW, width=8, joint="curve")
+                _arrowhead(draw, sm[-2], sm[-1], ARROW, 26)
+                draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), "第一阶段", fill=ARROW, font=f_lbl, anchor="mm")
             p2 = [xy(p) for p in plan.get("phase2") or []]
             p2 = [p for p in p2 if p]
             if len(p2) >= 2:
                 sm = _smooth(p2)
-                _dashed_line(draw, sm, ARROW2, 6, 16, 10)
-                _arrowhead(draw, sm[-2], sm[-1], ARROW2, 22)
-                draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 14), "第二阶段", fill=ARROW2, font=f_lbl, anchor="mm")
-            # 目标星
+                _dashed_line(draw, sm, ARROW2, 7, 16, 10)
+                _arrowhead(draw, sm[-2], sm[-1], ARROW2, 26)
+                draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), "第二阶段", fill=ARROW2, font=f_lbl, anchor="mm")
+            paths.append(("轴线", (plan.get("axis") or {}).get("path") or []))
             ax = plan.get("axis") or {}
             q = xy(int(ax.get("target") or 0)) if ax.get("target") else None
             if q:
                 x, y = q
                 star = []
                 for i in range(10):
-                    r = 16 if i % 2 == 0 else 7
-                    a = -math.pi / 2 + i * math.pi / 5
-                    star.append((x + r * math.cos(a), y + r * math.sin(a)))
+                    r = 18 if i % 2 == 0 else 8
+                    a_ = -math.pi / 2 + i * math.pi / 5
+                    star.append((x + r * math.cos(a_), y + r * math.sin(a_)))
                 draw.polygon(star, fill=(220, 170, 30), outline=(120, 80, 10))
-    # ── 标题 / 图例 / 脚注 ──
+                draw.text((x, y + 30), f"目标 {pn(int(ax['target']))}", fill=(120, 80, 10), font=f_lbl, anchor="mm")
+        # 轴线逐省：暗区画红斜纹 + 「暗区」，地形写在省名旁
+        for _label, path in paths:
+            for i, p in enumerate(path):
+                q = xy(int(p))
+                if not q:
+                    continue
+                x, y = q
+                t = terr(p)
+                s_ = sup_at(p)
+                axis_rows.append({"prov": int(p), "name": pn(p), "hop": i, "terrain": t["name"], "penalty": float(t["attack_penalty"]),
+                                  "supply": s_, "enemy": enemies(p)})
+                if s_ is not None and s_ < 2.0:
+                    for k in range(-16, 17, 6):               # 红斜纹
+                        draw.line([(x + k, y - 18), (x + k + 12, y + 18)], fill=DARK, width=2)
+                    draw.text((x, y - 28), "暗区", fill=DARK, font=_font(13, bold=True), anchor="mm")
+                if t["name"] and t["name"] not in ("平原",):
+                    draw.text((x - 12, y + 24), t["name"], fill=(60, 50, 40), font=_font(13, bold=True), anchor="mm")
+    # ── 标题 ──
     f_title = _font(26, bold=True)
     f_sub = _font(15)
     f_leg = _font(14)
+    f_panel = _font(14)
+    f_panel_b = _font(16, bold=True)
     pad = 16
-    tw = draw.textlength(title, font=f_title)
-    box = [pad, pad, pad + max(tw, draw.textlength(subtitle, font=f_sub)) + 28, pad + 76]
+    tw = _text_w(draw, title, f_title)
+    box = [pad, pad, pad + max(tw, _text_w(draw, subtitle, f_sub)) + 28, pad + 78]
     draw.rectangle(box, fill=(252, 249, 240), outline=(120, 110, 96), width=2)
     draw.text((pad + 14, pad + 8), title, fill=INK, font=f_title)
     draw.text((pad + 14, pad + 46), subtitle, fill=(80, 72, 64), font=f_sub)
-    # 图例（左下）
-    items = [("我方", OURS), ("盟友", ALLY), ("敌国", ENEMY), ("未交战", NEUTRAL), ("前线", FRONT)]
-    lx, ly = pad, img.height - pad - 30 * len(items) - 34
-    draw.rectangle([lx, ly, lx + 150, img.height - pad], fill=(252, 249, 240), outline=(120, 110, 96), width=2)
-    for i, (label, c) in enumerate(items):
-        yy = ly + 10 + i * 26
-        draw.rectangle([lx + 10, yy, lx + 34, yy + 14], fill=c, outline=(90, 86, 80))
-        draw.text((lx + 44, yy - 1), label, fill=INK, font=f_leg)
-    yy = ly + 10 + len(items) * 26
-    draw.polygon([(lx + 22, yy), (lx + 32, yy + 7), (lx + 22, yy + 14), (lx + 12, yy + 7)], fill=(190, 60, 60))
-    draw.text((lx + 44, yy - 1), "敌军 N 师", fill=INK, font=f_leg)
-    draw.line([(lx + 10, yy + 30), (lx + 34, yy + 30)], fill=ARROW, width=5)
-    draw.text((lx + 44, yy + 22), "推进箭头（虚线=第二阶段）", fill=INK, font=f_leg)
-    # 脚注（右下）
+    # ── 图例（左下）──
+    items = [("我方", OURS), ("盟友", ALLY), ("敌国（交战中）", ENEMY), ("未交战", NEUTRAL), ("前线", FRONT)]
+    n_leg = len(items) + 9
+    lx, ly = pad, img.height - pad - 24 * n_leg - 24
+    draw.rectangle([lx, ly, lx + 190, img.height - pad], fill=(252, 249, 240), outline=(120, 110, 96), width=2)
+    yy = ly + 10
+    for label, c in items:
+        draw.rectangle([lx + 10, yy + 2, lx + 34, yy + 15], fill=c, outline=(90, 86, 80))
+        draw.text((lx + 44, yy), label, fill=INK, font=f_leg)
+        yy += 24
+    draw.polygon([(lx + 22, yy - 2), (lx + 34, yy + 6), (lx + 22, yy + 14), (lx + 10, yy + 6)], fill=(190, 60, 60), outline=(110, 15, 15))
+    draw.text((lx + 44, yy), "敌军 N 师（接壤省）", fill=INK, font=f_leg)
+    yy += 24
+    draw.polygon([(lx + 22, yy - 2), (lx + 32, yy + 6), (lx + 22, yy + 14), (lx + 12, yy + 6)], outline=(150, 60, 60), fill=(236, 200, 200))
+    draw.text((lx + 44, yy), "敌军二线（往里一跳）", fill=INK, font=f_leg)
+    yy += 24
+    draw.rectangle([lx + 10, yy, lx + 36, yy + 16], fill=(60, 90, 140), outline=(20, 40, 80))
+    draw.text((lx + 18, yy + 8), "9", fill="white", font=f_sym2, anchor="mm")
+    draw.text((lx + 44, yy), "我军 N 师（接壤省旁）", fill=INK, font=f_leg)
+    yy += 24
+    draw.line([(lx + 10, yy + 8), (lx + 36, yy + 8)], fill=ARROW, width=6)
+    draw.text((lx + 44, yy), "推进：实线一阶段，虚线二阶段", fill=INK, font=f_leg)
+    yy += 24
+    draw.line([(lx + 10, yy + 8), (lx + 36, yy + 8)], fill=RAIL, width=3)
+    draw.text((lx + 44, yy), "铁路（粗=等级高）", fill=INK, font=f_leg)
+    yy += 24
+    draw.rectangle([lx + 12, yy, lx + 34, yy + 16], fill=(235, 240, 248), outline=HUB_OURS, width=3)
+    draw.text((lx + 44, yy), "我方补给站（数字=吞吐）", fill=INK, font=f_leg)
+    yy += 24
+    draw.ellipse([lx + 12, yy, lx + 34, yy + 16], fill=(240, 220, 220), outline=HUB_ENEMY, width=3)
+    draw.text((lx + 44, yy), "敌方补给站", fill=INK, font=f_leg)
+    yy += 24
+    for k in range(-6, 7, 6):
+        draw.line([(lx + 20 + k, yy + 2), (lx + 26 + k, yy + 16)], fill=DARK, width=2)
+    draw.text((lx + 44, yy), "补给暗区（估算<2）", fill=INK, font=f_leg)
+    yy += 24
+    draw.text((lx + 12, yy), "▲山地 △丘陵 ≈沼泽 ■城市", fill=INK, font=f_leg)
+    yy += 24
+    draw.text((lx + 12, yy), "●胜利点  ○薄弱点  星=目标", fill=INK, font=f_leg)
+    # ── 右侧面板：兵力 / 轴线 / 钉住 ──
+    if side_panel:
+        px0 = width + 14
+        py = pad + 4
+        draw.text((px0, py), "兵力对比（按段）", fill=INK, font=f_panel_b)
+        py += 26
+        tot_e = tot_f = 0
+        for s in (pic or {}).get("sections") or []:
+            e_, f_ = int(s.get("enemy_total") or 0), int(s.get("facing_total") or 0)
+            tot_e += e_
+            tot_f += f_
+            nm = str(s.get("name") or s.get("country") or "")
+            line1 = f"{nm[:14]}  敌 {e_} / 我 {f_}"
+            draw.text((px0, py), line1, fill=INK, font=f_panel)
+            py += 20
+            draw.text((px0 + 14, py), f"二线 {int(s.get('second_line') or 0)} · 预备 {int(s.get('reserve_total') or 0)}", fill=(90, 84, 76), font=f_leg)
+            py += 20
+        draw.text((px0, py), f"合计：敌 {tot_e} 师 / 我 {tot_f} 师", fill=(120, 20, 20), font=f_panel_b)
+        py += 34
+        draw.text((px0, py), "推进轴线（逐省）", fill=INK, font=f_panel_b)
+        py += 24
+        if axis_rows:
+            for row in axis_rows:
+                sup_s = "补给?" if row["supply"] is None else f"补给 {row['supply']:.1f}" + ("⚠" if row["supply"] < 2 else "")
+                pen = f" {int(round(row['penalty'] * 100)):+d}%" if row["penalty"] else ""
+                draw.text((px0, py), f"{row['hop']}格 {row['name'][:8]}", fill=INK, font=f_panel)
+                draw.text((px0 + 150, py), f"{row['terrain']}{pen}", fill=(60, 50, 40), font=f_panel)
+                draw.text((px0 + 290, py), f"敌 {row['enemy']}", fill=(120, 20, 20), font=f_panel)
+                draw.text((px0 + 345, py), sup_s, fill=(120, 20, 20) if (row["supply"] is not None and row["supply"] < 2) else (40, 70, 120), font=f_panel)
+                py += 20
+        else:
+            draw.text((px0, py), "（没有推进轴线）", fill=(90, 84, 76), font=f_panel)
+            py += 20
+        py += 14
+        if plan and plan.get("ok"):
+            if plan.get("second_echelon"):
+                draw.text((px0, py), f"投入 {plan.get('committed', '?')} 师 · 第二梯队 {plan['second_echelon']} 师", fill=INK, font=f_panel)
+                py += 22
+            pins = [x for x in (plan.get("pins") or []) if x.get("hold") and x.get("kind") != "未交战"]
+            if pins:
+                draw.text((px0, py), "钉住（只画前线不进攻）", fill=INK, font=f_panel_b)
+                py += 22
+                for x in pins[:6]:
+                    draw.text((px0, py), f"{x['name'][:12]}：敌 {x['enemy']}，留 {x['hold']} 师", fill=(70, 66, 60), font=f_panel)
+                    py += 20
+            rk = plan.get("risks") or {}
+            risks = []
+            for x in (rk.get("dark") or [])[:3]:
+                risks.append(f"暗区 {pn(x['prov'])}（第 {x['hops']} 格）")
+            for x in (rk.get("exposed") or [])[:3]:
+                risks.append(f"走廊旁敌 {pn(x['prov'])} {x['flank']} 师")
+            for x in (rk.get("bad_terrain") or [])[:3]:
+                risks.append(f"{pn(x['prov'])} {x['terrain']} {int(x['penalty'] * 100)}%")
+            if risks:
+                py += 8
+                draw.text((px0, py), "风险", fill=(120, 20, 20), font=f_panel_b)
+                py += 22
+                for s_ in risks[:6]:
+                    for ln in _wrap(draw, "⚠ " + s_, f_panel, PW - 20)[:2]:
+                        draw.text((px0, py), ln, fill=(120, 20, 20), font=f_panel)
+                        py += 20
+    # ── 脚注（地图右下）──
     if footnote:
-        fw = draw.textlength(footnote, font=f_leg)
-        draw.rectangle([img.width - pad - fw - 20, img.height - pad - 30, img.width - pad, img.height - pad],
+        fw = _text_w(draw, footnote, f_leg)
+        draw.rectangle([width - pad - fw - 20, img.height - pad - 28, width - pad, img.height - pad],
                        fill=(252, 249, 240), outline=(120, 110, 96), width=1)
-        draw.text((img.width - pad - fw - 10, img.height - pad - 25), footnote, fill=(90, 84, 76), font=f_leg)
+        draw.text((width - pad - fw - 10, img.height - pad - 24), footnote, fill=(90, 84, 76), font=f_leg)
     out_path = out_path or (Path(".") / f"warmap_{int(time.time())}.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path, "PNG")
-    return {"path": str(out_path), "width": img.width, "height": img.height,
+    sheet.save(out_path, "PNG")
+    return {"path": str(out_path), "width": sheet.width, "height": sheet.height,
             "crop": [cx0, cy0, cx1, cy1], "scale": round(sx, 4), "base": [W, H]}
 
 
-__all__ = ["BaseMap", "load_base", "render"]
+__all__ = ["BaseMap", "load_base", "render", "TERRAIN_CN"]

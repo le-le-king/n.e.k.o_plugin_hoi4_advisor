@@ -896,7 +896,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             foot = (f"数据：{'存档 ' + inputs.get('title_date', '') if inputs.get('source') == 'save' else '实时敌情图 ' + time.strftime('%m-%d %H:%M')}"
                     f" · 敌 {pic.get('enemy_total', 0)} 师 / 我 {pic.get('facing_total', 0)} 师 · 地形/补给为静态估算")
             info = warmap_mod.render(sit, base, plan, pic, an, geo, title=title, subtitle=subtitle, footnote=foot,
-                                     out_path=png, focus=focus)
+                                     out_path=png, focus=focus, supply=inputs.get("supply"), adj=inputs.get("adj"),
+                                     namer=inputs.get("namer"))
             try:
                 from PIL import Image as _Im
                 jpg = plans_dir / f"plan_{stamp}.jpg"
