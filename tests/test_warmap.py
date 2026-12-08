@@ -61,12 +61,12 @@ def test_render_advance_map(tmp_path):
     out = tmp_path / "plan.png"
     info = W.render(sit, base, plan, pic, None, None, title="德波战争形势图 · 1939年9月1日 · 参谋部拟",
                     subtitle="战役 · 先给主人看", footnote="数据：测试", out_path=out, focus=[1, 4, 5, 7], width=800)
-    assert out.exists() and info["width"] == 800 + 430 + 430 and info["height"] >= 400     # 地图 800 + 右侧面板 430
+    assert out.exists() and info["width"] == 800 + 430 and info["height"] >= 400     # 地图 800 + 右侧面板 430
+    from PIL import Image
+    arr = np.asarray(Image.open(out).convert("RGB")).astype(int)
     panel = arr[:, 800:]
     assert int((np.abs(panel - np.array((246, 242, 232))).max(axis=2) <= 2).sum()) > 1000   # 面板纸色
     assert int((np.abs(panel - np.array((40, 36, 32))).max(axis=2) <= 30).sum()) > 200        # 面板里有字
-    from PIL import Image
-    arr = np.asarray(Image.open(out).convert("RGB")).astype(int)
 
     def cnt(c, tol=8):
         return int((np.abs(arr - np.array(c)).max(axis=2) <= tol).sum())
