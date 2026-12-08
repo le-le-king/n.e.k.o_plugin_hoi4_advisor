@@ -7466,6 +7466,12 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             return {"ok": False, "display": "现在没有接壤的敌军（没在打仗，或者前线是空的）。", "hint": "原样转发。"}
         en = _s(enemy).strip()
         an, pic = await asyncio.to_thread(self._war_analyze, inputs, en)
+        if not en:
+            # 一份计划只针对一个国家：没说国名就取敌军最多的那个交战国（12-09 用户：打波兰别出对别国的图）
+            at_war = [s for s in an["sections"] if s.get("kind") != "未交战"]
+            if at_war:
+                en = str(max(at_war, key=lambda s: int(s.get("enemy") or 0)).get("country") or "")
+                an, pic = await asyncio.to_thread(self._war_analyze, inputs, en)
         namer = inputs["namer"]
         self._war_last = dict(inputs, analysis=an, pic=pic)
         want = _s(type).strip().lower() or "auto"

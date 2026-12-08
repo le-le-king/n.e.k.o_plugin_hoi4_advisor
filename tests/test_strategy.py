@@ -115,6 +115,13 @@ def test_plan_scale_and_pins():
     assert pl["committed"] == 9 and pl["second_echelon"] == 3        # 投入 = 主攻格沿边境 2 跳内的我军
     txt = ST.format_plan(pl, lambda p: f"P{p}")
     assert "阶段一：P4 → P7" in txt and "先出图给主人看" in txt
+    # 作战命令：一、突击集团 … 二、第二梯队 … 三、风险 … 要主人
+    assert pl["order"][0].startswith("一、突击集团：") and "共 9 师" in pl["order"][0] and "从P4突破" in pl["order"][0]
+    assert any("、第二梯队：3 师" in x for x in pl["order"]) and pl["order"][-1].startswith("要主人：")
+    assert any("、钉住：" in x and "留 7 个师" in x for x in pl["order"])      # P5 段（敌 8）留 80%
+    assert "作战计划（参谋部拟）" in txt and pl["country"] == "波兰"
+    # 别的国家的段（这里没有）不进计划；未交战的不钉
+    assert all(pin["country"] == "波兰" for pin in pl["pins"])
     # 没有胜利点、目标又近的格子 → 战术行动，她自己打
     sit2 = dict(sit, vp={})
     pl2 = ST.plan_campaign(sit2, pic, None, None, ADJ, 4, objective=7, namer=lambda p: f"P{p}")

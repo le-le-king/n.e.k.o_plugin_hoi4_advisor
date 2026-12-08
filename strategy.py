@@ -299,6 +299,26 @@ def _border_within(pic: dict, adj: dict, start: int, hops: int) -> set[int]:
                 out.add(nb)
                 q.append((nb, d + 1))
     return out
+def units_text(sit: dict, provs, namer=None) -> str:
+    """这些省里的我方部队写成「第 2 集团军（3 师）、第 3 集团军（2 师），另 6 师未编入集团军」；
+    不知道集团军名就写「克拉科夫、扎莫希奇当面的 11 个师」。"""
+    provs = [int(p) for p in provs]
+    army_at = sit.get("army_at") or {}
+    by_army: dict[str, int] = {}
+    for p in provs:
+        for nm, n in (army_at.get(p) or {}).items():
+            by_army[nm] = by_army.get(nm, 0) + int(n)
+    total = sum(_troops(sit, p, "friend") for p in provs)
+    if not total:
+        return "无兵"
+    if by_army:
+        named = "、".join(f"{nm}（{n} 师）" for nm, n in sorted(by_army.items(), key=lambda kv: -kv[1])[:4])
+        rest = total - sum(by_army.values())
+        return named + (f"，另 {rest} 师未编入集团军" if rest > 0 else "")
+    where = "、".join((str(namer(p)) if namer else f"省{p}") for p in provs[:2])
+    return f"{where}当面的 {total} 个师"
+
+
 def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, main_effort: int,
                   objective: int | None = None, namer=None, plan_type: str = "advance") -> dict:
     """一份战役计划。`main_effort` 是主攻格（接壤敌省），`objective` 可指定目标省。"""
@@ -319,12 +339,19 @@ def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, mai
     sec = an["sections"][sec_idx] if sec_idx is not None else None
     # 投入 = 主攻格沿边境 2 跳内的我军（突破集群），不是整条段的兵力
     near_rows = _border_within(pic, adj, int(main_effort), 2)
-    committed = sum(int(r["facing"]) for s2 in (pic.get("sections") or []) for r in s2["rows"] if int(r["prov"]) in near_rows)
+    # 投入 = 主攻格沿边境 2 跳内、我方省里的兵（按省去重：一个师挨着两个敌省只算一次）
+    our_provs = sorted({int(nb) for r in near_rows for nb in adj.get(int(r)) or ()
+                        if sit["ctrl"].get(int(nb)) in sit["friend"] or int(nb) in (sit.get("ours") or [])})
+    committed = sum(_troops(sit, p, "friend") for p in our_provs)
     second = math.ceil(committed * 0.3)
-    # 只钉**交战中**的段；没交战的国家（中立/盟友）不进计划（12-09 用户：图上怎么有针对盟友的作战计划）
+    # 一份计划只针对**一个国家**（主攻格所在的那国）：别的国家——不管是盟友、中立还是别的交战国——
+    # 都不进这份计划（12-09 用户：让她打波兰，为什么出对意大利作战的图）。只钉同一国交战中的其它段。
+    country = sec["country"] if sec else ""
     pins = [{"name": s["name"], "country": s["country"], "hold": max(s["hold"], math.ceil(s["enemy"] * 0.8)),
              "enemy": s["enemy"], "kind": s["kind"]}
-            for s in an["sections"] if (sec is None or s["name"] != sec["name"]) and s["kind"] != "未交战"]
+            for s in an["sections"] if s["name"] != (sec["name"] if sec else None) and s["kind"] != "未交战"
+            and (not country or s["country"] == country)]
+    other_fronts = [s["name"] for s in an["sections"] if s["kind"] != "未交战" and country and s["country"] != country]
     neutral = [s["name"] for s in an["sections"] if s["kind"] == "未交战"]
     scale = "战术行动"
     reasons = []
@@ -342,7 +369,38 @@ def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, mai
         if committed > max(1, total_us // 3):
             reasons.append(f"投入 {committed} 师，超过总兵力的三分之一")
     show_master = scale == "战役" or risks["cut_off_risk"] or plan_type == "encircle"
+    # 作战命令（正经的写法：以谁、多少兵、做什么、在哪里——刘亚楼「我作如下部署调整」那种）
+    def _n(p: int) -> str:
+        try:
+            return str(namer(int(p))) if namer else f"省{p}"
+        except Exception:  # noqa: BLE001
+            return f"省{p}"
+    main_name = _n(int(main_effort))
+    p1_end = _n(int(phase1[-1])) if phase1 else main_name
+    tgt_name = _n(int(axis["target"]))
+    tgt_kind = "胜利点" if axis["vp"] else ("补给站" if axis["is_hub"] else "要点")
+    order = []
+    cn = "一二三四五六七八九十"
+    order.append(f"{cn[0]}、突击集团：{units_text(sit, our_provs, namer)}，共 {committed} 师，从{main_name}突破，"
+                 f"第一步夺占{p1_end}{'（补给站）' if any(int(x) in (geo.hubs if geo else set()) for x in phase1) else ''}；"
+                 f"整补后第二步攻取{tgt_name}（{tgt_kind}）。")
+    for i, pin in enumerate(pins, start=2):
+        order.append(f"{cn[i - 1]}、钉住：{pin['name']}留 {pin['hold']} 个师，只画前线不进攻。")
+    order.append(f"{cn[len(pins) + 1]}、第二梯队：{second} 师，"
+                 f"留在{main_name}我方一侧，口子打开后跟进扩大战果、接替打光的师。")
+    risk_bits = []
+    if risks["dark"]:
+        risk_bits.append("、".join(_n(x["prov"]) for x in risks["dark"][:3]) + " 是补给暗区，推进到那里停一停等铁路")
+    if risks["bad_terrain"]:
+        risk_bits.append("、".join(f"{_n(x['prov'])}{x['terrain']}" for x in risks["bad_terrain"][:2]) + " 地形吃亏")
+    if risks["exposed"]:
+        risk_bits.append("、".join(_n(x["prov"]) for x in risks["exposed"][:2]) + " 走廊两侧敌军厚")
+    order.append(f"{cn[len(pins) + 2]}、风险："
+                 + ("；".join(risk_bits) if risk_bits else "无") + "。")
+    order.append("要主人：" + ("点头（这一仗算战役）；" if show_master else "") + f"把{main_name}到{tgt_name}的铁路升一级；"
+                 "造战斗机压住制空。")
     return {"ok": True, "type": plan_type, "scale": scale, "show_master": show_master,
+            "country": country, "other_fronts": other_fronts, "order": order,
             "scale_why": "；".join(reasons) or "单一方向、目标近、没有后路风险",
             "main_effort": int(main_effort), "axis": axis, "phase1": phase1, "phase2": phase2,
             "committed": committed, "second_echelon": second, "pins": pins, "neutral": neutral, "risks": risks,
@@ -506,6 +564,9 @@ def format_plan(pl: dict, namer=None) -> str:
         except Exception:  # noqa: BLE001
             return f"省{p}"
     lines = []
+    if pl.get("order"):
+        lines.append("作战计划（参谋部拟）：")
+        lines.extend("  " + x for x in pl["order"])
     if pl["type"] == "encircle":
         lines.append(f"包饺子：在 {pn(pl['meet'])} 捏口，两钳分别 {pl['meet_hops'][0]} / {pl['meet_hops'][1]} 格会合，"
                      f"能围住约 {pl['pocket_divs']} 个敌军师（突出部 {len(pl['pocket_provs'])} 省）。")

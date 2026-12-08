@@ -136,9 +136,30 @@ def from_save(path: str | Path, state_provs: dict[int, list[int]], tag_names: di
     ours = sorted(p for p, slot in ndist.items() if player_name in slot)
     total_us = sum(v for slot in ndist.values() for k, v in slot.items() if k in friend)
     total_them = sum(v for slot in ndist.values() for k, v in slot.items() if k not in friend)
+    # 我方的集团军：哪个集团军的哪几个师在哪个省（作战计划里要写"以第 X 集团军 N 个师…"）
+    army_at: dict[int, dict[str, int]] = {}
+    armies: dict[str, dict] = {}
+    try:
+        from . import oob as _oob
+        ob = _oob.build(root)
+        groups = [a for g in (ob.get("army_groups") or []) for a in (g.get("armies") or [])] + list(ob.get("direct_armies") or [])
+        for a in groups:
+            nm = str(a.get("name") or "")
+            if not nm:
+                continue
+            armies[nm] = {"divs": int(a.get("count") or 0), "provs": {}}
+            for d in a.get("divisions") or []:
+                pv = int(d.get("prov") or 0)
+                if pv:
+                    army_at.setdefault(pv, {})
+                    army_at[pv][nm] = army_at[pv].get(nm, 0) + 1
+                    armies[nm]["provs"][pv] = armies[nm]["provs"].get(pv, 0) + 1
+    except Exception as exc:  # noqa: BLE001 编制读不出来只影响计划里的部队名
+        log(f"集团军名册读不出来：{type(exc).__name__}: {exc}")
     log(f"存档局势：{len(nctrl)} 省有归属、{len(ndist)} 省有兵（友邦 {total_us} 师 / 其它 {total_them} 师），"
-        f"阵营 {len(friend)} 国，交战国 {len(enemy)} 国（{time.time() - t0:.0f} 秒）")
+        f"阵营 {len(friend)} 国，交战国 {len(enemy)} 国，集团军 {len(armies)} 个（{time.time() - t0:.0f} 秒）")
     return {"source": "save", "player": player_name, "tag": player, "date": str(root.get("date") or ""),
+            "army_at": army_at, "armies": armies,
             "names": names, "ctrl": nctrl, "dist": ndist, "friend": friend, "enemy": enemy,
             "vp": vp, "ours": ours, "total": {"us": total_us, "them": total_them}, "at": time.time()}
 

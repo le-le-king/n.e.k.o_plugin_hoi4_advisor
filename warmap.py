@@ -284,8 +284,8 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     pts_all = [cent[p] for p in (focus or rows_all) if p in cent] or list(cent.values())
     xs = [p[0] for p in pts_all]
     ys = [p[1] for p in pts_all]
-    mx = max(40.0, (max(xs) - min(xs)) * 0.25 + 30)
-    my = max(40.0, (max(ys) - min(ys)) * 0.25 + 30)
+    mx = max(30.0, (max(xs) - min(xs)) * 0.12 + 20)
+    my = max(30.0, (max(ys) - min(ys)) * 0.12 + 20)
     cx0, cx1 = max(0, int(min(xs) - mx)), min(W, int(max(xs) + mx))
     cy0, cy1 = max(0, int(min(ys) - my)), min(H, int(max(ys) + my))
     aspect = 16 / 10
@@ -310,7 +310,7 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     arr = arr * (1 - em) + np.asarray(BORDER, dtype=np.float32) * em
     arr = arr * (1 - fm) + np.asarray(FRONT, dtype=np.float32) * fm
     img = Image.fromarray(arr.astype(np.uint8), "RGB")
-    PW = 430 if side_panel else 0
+    PW = 540 if side_panel else 0
     sheet = Image.new("RGB", (width + PW, img.height), PAPER)
     sheet.paste(img, (0, 0))
     draw = ImageDraw.Draw(sheet)
@@ -330,6 +330,14 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             return str(namer(int(p))) if namer else f"省{p}"
         except Exception:  # noqa: BLE001
             return f"省{p}"
+
+    plan_country = (plan or {}).get("country") or ((pic or {}).get("sections") or [{}])[0].get("country") or ""
+    if not plan_country and pic and len(pic.get("sections") or []) == 1:
+        plan_country = pic["sections"][0].get("country") or ""
+
+    def is_plan_enemy(p: int) -> bool:
+        c = sit["ctrl"].get(int(p))
+        return bool(plan_country) and c == plan_country
 
     def terr(p: int) -> dict:
         return geo.terrain_of(int(p)) if geo is not None else {"name": "", "key": "", "width": 0, "attack_penalty": 0.0}
@@ -367,6 +375,8 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
                 continue
             q = xy(hp)
             side = _side(sit, hp)
+            if side == "enemy" and plan_country and not is_plan_enemy(hp):
+                continue                                   # 别国的补给站不画（这份计划只针对一国）
             thr = (hub_thr.get(hp) or {}).get("throughput")
             if side in ("ours", "ally") and thr:
                 draw.rectangle([q[0] - 9, q[1] - 9, q[0] + 9, q[1] + 9], fill=(235, 240, 248), outline=HUB_OURS, width=3)
@@ -378,6 +388,8 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     vp = sit.get("vp") or {}
     for p, v in vp.items():
         if v < 5 or not in_crop(p):
+            continue
+        if plan_country and not is_plan_enemy(p) and not (plan and plan.get("axis") and int(plan["axis"].get("target") or 0) == int(p)):
             continue
         q = xy(p)
         draw.ellipse([q[0] - 3, q[1] - 3, q[0] + 3, q[1] + 3], fill=(30, 30, 30))
@@ -416,8 +428,8 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
                     mid = pts[len(pts) // 2]
                     draw.text((mid[0], mid[1] - 18), "钉住", fill=PIN, font=_font(14, bold=True), anchor="mm")
     # ── 兵力符号 ──
-    f_sym = _font(16, bold=True)
-    f_sym2 = _font(13, bold=True)
+    f_sym = _font(11, bold=True)
+    f_sym2 = _font(11, bold=True)
     if pic:
         rows = [r for s in pic.get("sections") or [] for r in s["rows"]]
         # 二线：接壤省往里一跳的敌军（空心菱形）
@@ -435,9 +447,10 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             q = xy(p)
             if q:
                 x, y = q
-                d = 9
+                d = 5
                 draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], outline=(150, 60, 60), fill=(236, 200, 200))
-                draw.text((x, y), str(n), fill=(120, 30, 30), font=f_sym2, anchor="mm")
+                if n >= 3:
+                    draw.text((x + d + 1, y - 6), str(n), fill=(120, 30, 30), font=_font(10, bold=True), anchor="lm")
         rows.sort(key=lambda r: -(int(r["enemy"]) + int(r["facing"])))
         drawn = 0
         for r in rows:
@@ -448,13 +461,13 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
                 continue
             x, y = q
             if int(r["enemy"]) > 0:
-                d = 14
-                draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], fill=(190, 60, 60), outline=(110, 15, 15), width=2)
-                draw.text((x, y), str(r["enemy"]), fill="white", font=f_sym, anchor="mm")
+                d = 7                                              # 菱形 14px，不把省盖住；数字写在右边
+                draw.polygon([(x, y - d), (x + d, y), (x, y + d), (x - d, y)], fill=(190, 60, 60), outline=(110, 15, 15))
+                draw.text((x + d + 2, y), str(r["enemy"]), fill=(110, 15, 15), font=f_sym, anchor="lm")
                 drawn += 1
             if int(r["facing"]) > 0:
-                draw.rectangle([x + 8, y + 6, x + 38, y + 26], fill=(60, 90, 140), outline=(20, 40, 80), width=2)
-                draw.text((x + 23, y + 16), str(r["facing"]), fill="white", font=f_sym2, anchor="mm")
+                draw.rectangle([x - 17, y + 6, x - 3, y + 15], fill=(60, 90, 140), outline=(20, 40, 80))
+                draw.text((x - 19, y + 10), str(r["facing"]), fill=(20, 40, 80), font=f_sym2, anchor="rm")
                 drawn += 1
     # ── 薄弱点圈 ──
     if analysis:
@@ -465,9 +478,9 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             if q:
                 x, y = q
                 for a_ in range(0, 360, 30):
-                    draw.arc([x - 20, y - 20, x + 20, y + 20], a_, a_ + 18, fill=WEAK, width=3)
+                    draw.arc([x - 12, y - 12, x + 12, y + 12], a_, a_ + 18, fill=WEAK, width=2)
     # ── 计划：箭头 / 目标星 / 暗区 ──
-    f_lbl = _font(16, bold=True)
+    f_lbl = _font(14, bold=True)
     axis_rows = []
     if plan and plan.get("ok"):
         paths = []
@@ -477,8 +490,8 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
                 pts = [p for p in pts if p]
                 if len(pts) >= 2:
                     sm = _smooth(pts)
-                    draw.line(sm, fill=ARROW, width=8, joint="curve")
-                    _arrowhead(draw, sm[-2], sm[-1], ARROW, 26)
+                    draw.line(sm, fill=ARROW, width=6, joint="curve")
+                    _arrowhead(draw, sm[-2], sm[-1], ARROW, 20)
                     draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), label, fill=ARROW, font=f_lbl, anchor="mm")
                     paths.append((label, plan[key]))
             q = xy(int(plan["meet"]))
@@ -490,15 +503,15 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
             p1 = [p for p in p1 if p]
             if len(p1) >= 2:
                 sm = _smooth(p1)
-                draw.line(sm, fill=ARROW, width=8, joint="curve")
-                _arrowhead(draw, sm[-2], sm[-1], ARROW, 26)
+                draw.line(sm, fill=ARROW, width=6, joint="curve")
+                _arrowhead(draw, sm[-2], sm[-1], ARROW, 20)
                 draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), "第一阶段", fill=ARROW, font=f_lbl, anchor="mm")
             p2 = [xy(p) for p in plan.get("phase2") or []]
             p2 = [p for p in p2 if p]
             if len(p2) >= 2:
                 sm = _smooth(p2)
-                _dashed_line(draw, sm, ARROW2, 7, 16, 10)
-                _arrowhead(draw, sm[-2], sm[-1], ARROW2, 26)
+                _dashed_line(draw, sm, ARROW2, 5, 14, 9)
+                _arrowhead(draw, sm[-2], sm[-1], ARROW2, 20)
                 draw.text((sm[len(sm) // 2][0], sm[len(sm) // 2][1] - 16), "第二阶段", fill=ARROW2, font=f_lbl, anchor="mm")
             paths.append(("轴线", (plan.get("axis") or {}).get("path") or []))
             ax = plan.get("axis") or {}
@@ -507,11 +520,11 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
                 x, y = q
                 star = []
                 for i in range(10):
-                    r = 18 if i % 2 == 0 else 8
+                    r = 13 if i % 2 == 0 else 6
                     a_ = -math.pi / 2 + i * math.pi / 5
                     star.append((x + r * math.cos(a_), y + r * math.sin(a_)))
                 draw.polygon(star, fill=(220, 170, 30), outline=(120, 80, 10))
-                draw.text((x, y + 30), f"目标 {pn(int(ax['target']))}", fill=(120, 80, 10), font=f_lbl, anchor="mm")
+                draw.text((x, y + 22), f"目标 {pn(int(ax['target']))}", fill=(120, 80, 10), font=_font(13, bold=True), anchor="mm")
         # 轴线逐省：暗区画红斜纹 + 「暗区」，地形写在省名旁
         for _label, path in paths:
             for i, p in enumerate(path):
@@ -584,7 +597,18 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     if side_panel:
         px0 = width + 14
         py = pad + 4
-        draw.text((px0, py), "兵力对比（按段）", fill=INK, font=f_panel_b)
+        f_order = _font(15)
+        f_order_b = _font(17, bold=True)
+        if plan and plan.get("order"):
+            draw.text((px0, py), "作战计划（参谋部拟）", fill=(120, 20, 20), font=f_order_b)
+            py += 28
+            for clause in plan["order"]:
+                for ln in _wrap(draw, clause, f_order, PW - 24):
+                    draw.text((px0, py), ln, fill=INK, font=f_order)
+                    py += 21
+                py += 4
+            py += 10
+        draw.text((px0, py), f"兵力对比（{'按段' if not plan_country else plan_country}）", fill=INK, font=f_panel_b)
         py += 26
         tot_e = tot_f = 0
         for s in (pic or {}).get("sections") or []:
