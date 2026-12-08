@@ -121,7 +121,8 @@ def enemy_front(dist: dict, ctrl: dict, names: dict, friend: set[str], adj: dict
                 break
         rows.sort(key=lambda r: (-r["enemy"], r["prov"]))
         countries = sorted({r["country"] for r in rows if r["country"]})
-        country = countries[0] if countries else "敌军"
+        # 段以**敌军最多的那国**命名（12-08 真机：法瑞卢三国的一段被叫成「卢森堡段」）
+        country = max(countries, key=lambda c: sum(r["enemy"] for r in rows if r["country"] == c)) if countries else "敌军"
         sections.append({"country": country, "countries": countries, "rows": rows,
                          "enemy_total": sum(r["enemy"] for r in rows),
                          "facing_total": sum(r["facing"] for r in rows),

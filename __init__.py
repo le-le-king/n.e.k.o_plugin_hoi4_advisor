@@ -70,6 +70,7 @@ from . import ptt as ptt_mod
 from . import reader_fetch as reader_fetch_mod
 from . import squads as squads_mod
 from . import taskhub as taskhub_mod
+from . import terrain as terrain_mod
 from . import voiceorder as voiceorder_mod
 from . import warscope as warscope_mod
 from . import zone as zone_mod
@@ -256,6 +257,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         self._hub: taskhub_mod.TaskHub | None = None
         self._enemy_watch: enemyfront_mod.FrontWatcher | None = None
         self._lessons: lessons_mod.LessonBook | None = None
+        self._geo: terrain_mod.GeoData | None = None
+        self._geo_supply: dict = {}
         self._last_game_fp: dict = {}
         self._lessons_used: set[str] = set()
         self._review_thread: threading.Thread | None = None
@@ -757,6 +760,25 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             adj = live.adjacency() or {}
             pic = enemyfront_mod.enemy_front(dist, ctrl, names, friend, adj, ours)
             enemyfront_mod.label_sections(pic, namer=self._place_namer())
+            # 0.17.10：每格带地形（静态），每段带地形汇总 + 补给估算
+            geo = self._ensure_geo()
+            if geo is not None:
+                smap = self._supply_map()
+                for s in pic.get("sections") or []:
+                    for r in s["rows"]:
+                        t = geo.terrain_of(int(r["prov"]))
+                        r["terrain"] = t["name"]
+                        r["width"] = t["width"]
+                        r["attack_penalty"] = t["attack_penalty"]
+                    provs = [int(r["prov"]) for r in s["rows"]]
+                    sm = geo.summarize(provs)
+                    s["terrain_counts"] = sm["counts"]
+                    s["good"] = sm["good"]
+                    s["bad"] = sm["bad"]
+                    if smap is not None:
+                        d = geo.describe_supply(provs, smap)
+                        s["supply_avg"] = d["avg"]
+                        s["supply_min"] = d["min"]
             return pic
         except Exception as exc:  # noqa: BLE001
             logs.write(config.data_dir(), f"敌情图算不出来：{type(exc).__name__}: {exc}")
@@ -806,9 +828,14 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             if section and section not in s.get("name", "") and section not in (s.get("countries") or []):
                 continue
             out.append(f"■ {s['name']}：敌 {s['enemy_total']} 师 / 对面我方 {s['facing_total']} 师"
-                       f" / 敌二线 {s.get('second_line', 0)} / 预备 {s.get('reserve_total', 0)}")
+                       f" / 敌二线 {s.get('second_line', 0)} / 预备 {s.get('reserve_total', 0)}"
+                       + ("；地形：" + "、".join(f"{k} {v}" for k, v in sorted((s.get('terrain_counts') or {}).items(), key=lambda kv: -kv[1])) if s.get("terrain_counts") else "")
+                       + (f"；补给估算 均 {s['supply_avg']:.1f} / 最低 {s['supply_min']:.1f}" if s.get("supply_avg") is not None else ""))
             for r in s["rows"][:8]:
-                out.append(f"   · {r.get('name') or ('省' + str(r['prov']))}（{r['country']}）敌 {r['enemy']} 师，对面我 {r['facing']} 师")
+                out.append(f"   · {r.get('name') or ('省' + str(r['prov']))}（{r['country']}）敌 {r['enemy']} 师，对面我 {r['facing']} 师"
+                           + (f"，{r['terrain']} {r['width']}宽" if r.get("terrain") else ""))
+            if s.get("good"):
+                out.append("   可以当主攻的：" + "、".join((self._place_namer()(int(p)) or f"省{p}") for p in s["good"][:6]))
             if len(s["rows"]) > 8:
                 out.append(f"   … 还有 {len(s['rows']) - 8} 格")
         return "\n".join(out)
@@ -3321,8 +3348,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                         nm = f"{nm}·省{t['prov']}"
                     seen_name[nm] = 1
                     who = "、".join(sorted(t.get("who") or {})) or "外国"
-                    bits.append(f"{nm}（{who}，{t['units']} 个师）" if t["units"]
-                                else f"{nm}（{who}，空）")
+                    tl = self._terrain_label(int(t["prov"]))
+                    bits.append((f"{nm}（{who}，{t['units']} 个师{'，' + tl if tl else ''}）" if t["units"]
+                                else f"{nm}（{who}，空{'，' + tl if tl else ''}）"))
                 head = (f"压上去了：{len(rows)} 个接邻的省一起"
                         f"（{'；'.join(bits)}"
                         + ("…" if len(rows) > 8 else "") + "）。")
@@ -6910,6 +6938,21 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 "meta": {"rows": rows, "summary": book.summary()}}
 
     @plugin_entry(
+        id="panel_geo_status",
+        name="地形/补给图状态",
+        description="给面板用：地形图加载了多少省、补给站，补给网算没算。",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    async def entry_geo_status(self, **_):
+        geo = await asyncio.to_thread(self._ensure_geo)
+        smap = await asyncio.to_thread(self._supply_map)
+        return Ok({"ok": True, "loaded": geo is not None,
+                   "provinces": len(geo.provinces) if geo else 0,
+                   "hubs": len(geo.hubs) if geo else 0,
+                   "supply_ready": smap is not None,
+                   "supply_hubs": sum(1 for v in (smap or {}).get("hubs", {}).values() if v.get("throughput", 0) > 0) if smap else 0})
+
+    @plugin_entry(
         id="panel_lessons_status",
         name="技能库状态",
         description="给面板用：记了多少条不能再犯 / 可以照干。",
@@ -6917,6 +6960,169 @@ class HoI4AdvisorPlugin(NekoPluginBase):
     )
     async def entry_lessons_status(self, **_):
         return Ok(dict(self._ensure_lessons().summary(), ok=True))
+
+    # ── 0.17.10 地形图 + 补给图 ───────────────────────
+
+    def _ensure_geo(self) -> terrain_mod.GeoData | None:
+        if self._geo is not None:
+            return self._geo
+        gd = self._game_dir()
+        if not gd:
+            return None
+        try:
+            from . import atlas as _atlas
+            mods = _atlas.discover_mods(Path(gd))
+            self._geo = terrain_mod.load(Path(gd), mods, config.data_dir(),
+                                         log=lambda m: logs.write(config.data_dir(), m))
+        except Exception as exc:  # noqa: BLE001
+            logs.write(config.data_dir(), f"地形图加载失败：{type(exc).__name__}: {exc}")
+            self._geo = None
+        return self._geo
+
+    def _player_tag(self) -> str:
+        hint = self._player_hint() or {}
+        return str(hint.get("tag") or "").upper()
+
+    def _supply_map(self) -> dict | None:
+        """本国补给网估计（按首都州 + 本国州算，缓存到重载）。"""
+        geo = self._ensure_geo()
+        tag = self._player_tag()
+        if geo is None or not tag:
+            return None
+        key = (geo.capital_state(tag), tag)
+        if self._geo_supply.get("key") != key:
+            try:
+                self._geo_supply = dict(geo.supply_map(key[0], self._live().adjacency(), tag), key=key)
+            except Exception as exc:  # noqa: BLE001
+                logs.write(config.data_dir(), f"补给图算不出来：{type(exc).__name__}: {exc}")
+                return None
+        return self._geo_supply
+
+    def _terrain_label(self, prov: int) -> str:
+        geo = self._ensure_geo()
+        if geo is None:
+            return ""
+        t = geo.terrain_of(int(prov))
+        if t["type"] != "land":
+            return t["name"]
+        pen = f" {int(round(t['attack_penalty'] * 100)):+d}%" if t["attack_penalty"] else ""
+        return f"{t['name']} {t['width']}宽{pen}"
+
+    def _geo_provs(self, country: str, section: str, provinces: str) -> list[int]:
+        """工具参数 → 省号列表：给了省号用省号；给了国名/段名就从敌情图里挑那一国/那一段。"""
+        provs: list[int] = []
+        for tok in re.split(r"[\s,，、;；]+", provinces or ""):
+            if tok.strip().isdigit():
+                provs.append(int(tok))
+        if provs or not (country or section):
+            return provs
+        w = self._enemy_watch
+        pic = w.last if (w is not None and w.last) else None
+        if pic is None:
+            pic = self._enemy_front_compute()
+        if not pic:
+            return []
+        for s in pic.get("sections") or []:
+            hit_c = country and (country in s.get("name", "") or country in (s.get("countries") or []))
+            hit_s = section and section in s.get("name", "")
+            if hit_c or hit_s or (not country and not section):
+                provs.extend(int(r["prov"]) for r in s.get("rows") or [])
+        return sorted(set(provs))
+
+    def _geo_report(self, provs: list[int], want: str) -> dict:
+        geo = self._ensure_geo()
+        if geo is None:
+            return {"ok": False, "display": "地形图没加载（游戏目录指错，或没找到 map/definition.csv）。", "hint": "原样转发。"}
+        provs = [int(p) for p in provs if geo.is_land(int(p))]
+        if not provs:
+            return {"ok": False, "display": "没有可看的陆地省。", "hint": "给省号、国名或敌情图的段名。"}
+        namer = self._place_namer()
+
+        def pn(p) -> str:
+            try:
+                return namer(int(p)) or f"省{p}"
+            except Exception:  # noqa: BLE001
+                return f"省{p}"
+        lines = []
+        if want == "terrain":
+            sm = geo.summarize(provs)
+            lines.append(f"地形图：{len(provs)} 省——" + "、".join(f"{k} {v}" for k, v in sorted(sm["counts"].items(), key=lambda kv: -kv[1]))
+                         + f"；平均攻方惩罚 {int(round(sm['avg_penalty'] * 100)):+d}%")
+            for p in sorted(provs, key=lambda p: geo.terrain_of(p)["attack_penalty"]):
+                t = geo.terrain_of(p)
+                lines.append(f"  · {pn(p)}（省{p}）：{t['name']}，宽 {t['width']}（每多一个方向 +{t['per_dir']}），"
+                             f"攻方 {int(round(t['attack_penalty'] * 100)):+d}%"
+                             + ("，沿海" if t["coastal"] else "") + (f"——{t['note']}" if t["note"] else ""))
+            if sm["good"]:
+                lines.append("可以当主攻的：" + "、".join(pn(p) for p in sm["good"][:8]))
+            if sm["bad"]:
+                lines.append("别当主攻的：" + "、".join(pn(p) for p in sm["bad"][:8]))
+            return {"ok": True, "display": "\n".join(lines), "hint": "原样转发。主攻选平原/沙漠；山地沼泽城市围而不打。",
+                    "meta": {"summary": sm, "rows": [dict(geo.terrain_of(p), name_cn=pn(p)) for p in provs]}}
+        smap = self._supply_map()
+        if smap is None:
+            return {"ok": False, "display": "补给图算不出来（不知道你玩哪国，或地图没加载）。", "hint": "原样转发。"}
+        d = geo.describe_supply(provs, smap)
+        tag = self._player_tag()
+        hubs = sorted(((h, v) for h, v in smap["hubs"].items() if v.get("throughput", 0) > 0), key=lambda x: -x[1]["throughput"])
+        lines.append(f"补给图（{tag}，静态估算——游戏里按 F4 为准）：补给站 {len(hubs)} 个，"
+                     f"铁路是瓶颈的 {sum(1 for _h, v in hubs if v.get('rail_level') in (1, 2))} 个；"
+                     f"这片 {len(d['rows'])} 省平均约 {d['avg']:.1f}，最差 {d['min']:.1f}"
+                     + (f"，会断补的 {len(d['dark'])} 个：{'、'.join(pn(p) for p in d['dark'][:8])}" if d["dark"] else "。"))
+        for p in sorted(provs, key=lambda p: next((r["total"] for r in d["rows"] if r["prov"] == p), 9))[:12]:
+            r = next((r for r in d["rows"] if r["prov"] == p), None)
+            if r:
+                lines.append(f"  · {pn(p)}（省{p}）：约 {r['total']:.1f}（州 {r['state']:.1f} + 补给站 {r['hub']:.1f}）")
+        low = [(h, v) for h, v in hubs if v.get("rail_level") in (1, 2)][:6]
+        if low:
+            lines.append("铁路是瓶颈的补给站（升那条铁路吞吐 +5/级）：" + "、".join(f"{pn(h)}（{v['rail_level']} 级 → {v['throughput']}）" for h, v in low))
+        return {"ok": True, "display": "\n".join(lines),
+                "hint": "原样转发。估算 ≤2 的省部队多了会断补；敌国的省只算了本国补给站，打下后要等铁路转换（10 天）才能用它们的；铁路瓶颈让用户升铁路或机动化。",
+                "meta": {"avg": d["avg"], "min": d["min"], "dark": d["dark"], "rows": d["rows"][:40],
+                         "hubs": [{"prov": h, **v} for h, v in hubs[:40]]}}
+
+    @llm_tool(
+        name="hoi4_terrain",
+        description=(
+            "**地形图**：每省的地形、战斗宽度、攻方惩罚（平原 70 宽 0%，森林 60 宽 -15%，山地 50 宽 -50%，"
+            "城市 80 宽 -30%……），以及一组省里哪些能当主攻、哪些别碰。"
+            "country=国名（看该国接壤的每个省）/ section=敌情图段名 / provinces=省号列表。"
+            "选主攻方向、判断「为什么打不动」时调它。数据来自地图文件，**只读**。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "country": {"type": "string", "description": "国名，如「波兰」：看敌情图里该国接壤的省"},
+                "section": {"type": "string", "description": "敌情图的段名，如「波兰·克拉科夫段」"},
+                "provinces": {"type": "string", "description": "省号列表（空格/逗号分隔）"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_terrain(self, *, country: str = "", section: str = "", provinces: str = ""):
+        provs = await asyncio.to_thread(self._geo_provs, _s(country).strip(), _s(section).strip(), _s(provinces))
+        return self._geo_report(provs, "terrain")
+
+    @llm_tool(
+        name="hoi4_supply",
+        description=(
+            "**补给图**（静态估算）：本国的补给站/港口、每个站的吞吐和铁路等级（瓶颈在哪）、"
+            "一组省的补给估算和会断补的省。country / section / provinces 同 hoi4_terrain。"
+            "打之前看「推进到哪会断补」「哪条铁路要升」时调它。游戏里的真实补给按 F4 为准。**只读**。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "country": {"type": "string", "description": "国名：看敌情图里该国接壤的省"},
+                "section": {"type": "string", "description": "敌情图的段名"},
+                "provinces": {"type": "string", "description": "省号列表"},
+            },
+            "required": [],
+        },
+    )
+    async def hoi4_supply(self, *, country: str = "", section: str = "", provinces: str = ""):
+        provs = await asyncio.to_thread(self._geo_provs, _s(country).strip(), _s(section).strip(), _s(provinces))
+        return self._geo_report(provs, "supply")
 
     @llm_tool(
         name="hoi4_enemy_front",

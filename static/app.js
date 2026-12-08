@@ -1171,6 +1171,7 @@
     if (HUD.events) parts.push('读事件：' + (HUD.events.enabled ? '盯着画面' : '暂停') + '，读到 ' + ((HUD.events.stats || {}).popups || 0) + ' 个弹窗');
     if (HUD.readers) parts.push(readerText(HUD.readers));
     if (HUD.lessons && HUD.lessons.total) parts.push('技能库：不能再犯 ' + (HUD.lessons.mistakes || 0) + ' 条、可以照干 ' + (HUD.lessons.works || 0) + ' 条');
+    if (HUD.geo && HUD.geo.loaded) parts.push('地形图：' + (HUD.geo.provinces || 0) + ' 省' + (HUD.geo.supply_ready ? '，补给站 ' + (HUD.geo.supply_hubs || 0) + ' 个' : ''));
     if (HUD.enemy && HUD.enemy.summary) parts.push(HUD.enemy.summary + (HUD.enemy.alive ? '' : '（监控没跑）') + (HUD.enemy.last_change ? '｜最近：' + HUD.enemy.last_change : ''));
     el.textContent = parts.join(' ｜ ');
     var bL = $('hud-lock'), bT = $('hud-tasks'), bE = $('hud-events');
@@ -1187,6 +1188,7 @@
     try { HUD.parse = await call('startup_parse_progress', {}); } catch (e) { HUD.parse = null; }
     try { HUD.enemy = await call('panel_enemy_status', {}); } catch (e) { HUD.enemy = null; }
     try { HUD.lessons = await call('panel_lessons_status', {}); } catch (e) { HUD.lessons = null; }
+    try { HUD.geo = await call('panel_geo_status', {}); } catch (e) { HUD.geo = null; }
     renderHud();
     // 工具名要看 reader 开没开（版图/前线走 exe 还是 DLL），状态到了就把清单重画一遍
     if (S.startup && (S.startup.running || S.startup.ready)) renderChecklist(S.startup, READY);
