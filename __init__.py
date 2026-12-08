@@ -1194,6 +1194,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         hint0 = self._player_hint() or {}
         text = (f"【参谋部通报·不是玩家】（我方 {hint0.get('name') or hint0.get('tag') or '?'}，"
                 f"这是敌人的部署变化，不是你的部队）{line}。当前：{self._enemy_front_summary(pic)}。")
+        # 0.18.0：敌情变了也把薄弱点带上——她据此判断是不是进攻窗口
+        text += self._weak_points_line()
         reply, cmd = "", ""
         try:
             got = route.author_chat(voicebrain.build_messages(
