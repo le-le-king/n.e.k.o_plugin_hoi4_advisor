@@ -670,9 +670,18 @@ def startup_status() -> dict:
         saved = json.loads(_startup_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         saved = {}
-    if not cur.get("ready") and saved.get("ready"):
-        # 磁盘上有"已完成"的记录，但内存里没有（刚重载）——以磁盘为准，
-        # 顺手把内存补上，免得面板显示"未就绪"却能用。
+    same_game = False
+    try:
+        from . import taskhub as _th
+        fp_now = _th.game_fingerprint()
+        fp_saved = saved.get("game_fp") or {}
+        same_game = bool(fp_now.get("pid")) and int(fp_now.get("pid") or 0) == int(fp_saved.get("pid") or 0) \
+            and int(fp_now.get("started") or 0) == int(fp_saved.get("started") or 0)
+    except Exception:  # noqa: BLE001
+        same_game = False
+    if not cur.get("ready") and saved.get("ready") and same_game:
+        # 磁盘上有"已完成"的记录，但内存里没有（刚重载）——**同一局**才以磁盘为准，
+        # 顺手把内存补上。换了局（pid/启动时间不同）就不恢复：上一局的「就绪」不算数（0.17.11）
         with _START_LOCK:
             _STARTUP.update({
                 "ready": True, "ok": True, "percent": 100.0, "phase": "就绪",
@@ -681,11 +690,13 @@ def startup_status() -> dict:
                 "game_dir": saved.get("game_dir", ""),
                 "world": saved.get("world", ""),
                 "agent": saved.get("agent", ""),
+                "game_fp": saved.get("game_fp") or {},
             })
             cur = dict(_STARTUP)
     return {
         "ok": True,
         "ready": bool(cur.get("ready")),
+        "same_game": same_game,
         "running": bool(cur.get("running")),
         "percent": float(cur.get("percent") or 0.0),
         "phase": cur.get("phase") or "",
@@ -1091,7 +1102,33 @@ def _startup_runner(save_path: str, game_dir: str) -> None:
             return bad("等游戏进程",
                        "没看到 hoi4.exe。先把游戏开到地图界面（读档或开新局），"
                        "再点「开始启动」重试。")
-        _startup_set(percent=22.0)
+        # 0.17.11：进程在还不算——要读进存档（内存里有师）。用户 12-08：游戏停在主菜单
+        # 点「启动游戏」也显示成功。最多再等 20 秒，等的时候提示去读档。
+        _startup_set(percent=20.0, phase="等游戏读进存档")
+        from . import livegame as _lg0
+        _lg = _lg0.LiveGame(config.data_dir(), log=lambda m: None)
+        got_in = False
+        _t0 = time.time()
+        while time.time() - _t0 < 20.0:
+            try:
+                ig, igd = _lg.in_game()
+            except Exception:  # noqa: BLE001
+                ig, igd = None, ""
+            if ig:
+                got_in = True
+                break
+            if ig is None:
+                got_in = None       # 判据拿不到（DLL 版分布表冷）：不拦，后面就绪还会查
+                break
+            _startup_set(phase=f"等游戏读进存档（{int(time.time() - _t0)} 秒）：{igd}")
+            time.sleep(1.0)
+        if got_in is False:
+            _startup_step("等游戏进程", True, f"pid={proc.get('pid')}")
+            _startup_step("读进存档", False, "游戏开着但还在主菜单（内存里一个师都没有）")
+            return bad("读进存档",
+                       "游戏开了但还没读进存档。在游戏里读档或开新局，进了地图再点「启动游戏」。")
+        _startup_set(percent=22.0, game_fp={"pid": int(proc.get("pid") or 0),
+                                            "started": int(proc.get("started_at") or 0)})
         started_at = float(proc.get("started_at") or 0)
         when = ""
         if started_at > 0:

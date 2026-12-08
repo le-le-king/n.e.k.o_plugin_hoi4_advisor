@@ -1145,6 +1145,33 @@ class LiveGame:
             finally:
                 ag.close()
 
+    def in_game(self) -> tuple[bool | None, str]:
+        """游戏有没有真的读进一局（0.17.11）。
+
+        12-08 真机：游戏刚开、还在主菜单，面板就显示「启动成功」——进程在、代理注入了、存档在硬盘上、
+        reader 快照也有数，四样都不要求"读进存档"。真正的判据是**内存里有没有师**：
+        reader 版看 units 快照里所有国家的师数（主菜单时引擎没加载任何剧本，一个师都没有）；
+        DLL 版窥常驻分布表（冷了返回 None = 不知道）。
+        """
+        rd = getattr(self, "reader", None)
+        if rd is not None and rd.enabled():
+            try:
+                u = rd.units(max_age=30.0)
+            except Exception:  # noqa: BLE001
+                u = None
+            if u is None:
+                return None, "units 快照还没好"
+            n = sum(len(c.get("units") or []) for c in u.get("countries") or [])
+            return (n > 0), (f"内存里 {n} 个师" if n else "内存里一个师都没有（主菜单/读档中）")
+        try:
+            _age, d = self.peek_dist(max_age=120.0)
+        except Exception:  # noqa: BLE001
+            d = {}
+        if not d:
+            return None, "分布表还没好"
+        n = sum(int(c) for slot in d.values() for c in (slot or {}).values())
+        return (n > 0), (f"分布表 {n} 个师" if n else "分布表空的（主菜单/读档中）")
+
     def peek_dist(self, max_age: float = 300.0) -> tuple[float, dict]:
         """只窥常驻分布表、不连游戏（0.9.14）。
 

@@ -683,6 +683,35 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 pass
         logs.write(config.data_dir(), f"这局复盘：记了 {n} 条" + ("｜" + reply if reply else ""))
 
+    def _units_of_country_named(self, name: str) -> int:
+        """内存里叫这个名字的国家有几个师（reader 快照优先；拿不到返回 -1 = 不知道）。"""
+        n = str(name or "").strip()
+        if not n:
+            return -1
+        live = self._live()
+        try:
+            rd = getattr(live, "reader", None)
+            if rd is not None and rd.enabled():
+                u = rd.units(max_age=30.0)
+                if u is None:
+                    return -1
+                for c in u.get("countries") or []:
+                    nm = str(c.get("short") or c.get("full") or "")
+                    if nm == n or n in nm or nm in n:
+                        return len(c.get("units") or [])
+                return 0
+            _age, d = live.peek_dist(max_age=120.0)
+            if not d:
+                return -1
+            rows = live.peek_named(max_age=900.0) or []
+            addrs = {int(r["addr"]) for r in rows if r.get("addr") and
+                     (str(r.get("short") or "") == n or n in str(r.get("short") or "") or str(r.get("short") or "") in n)}
+            if not addrs:
+                return -1
+            return sum(int(c) for slot in d.values() for a, c in (slot or {}).items() if int(a) in addrs)
+        except Exception:  # noqa: BLE001
+            return -1
+
     def _voice_context(self) -> str:
         """给她拟令用的军情：玩家国、日期、兵力架构（存档里的集团军群/集团军名单）。只拿现成缓存。"""
         lines: list[str] = []
@@ -6535,9 +6564,23 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                     pass
         except Exception as exc:  # noqa: BLE001
             connected, detail = False, f"{type(exc).__name__}: {exc}"
+        # 0.17.11：进程在 ≠ 读进存档了。主菜单时代理照样注入、存档照样在硬盘上，
+        # 以前这里就报「就绪」。现在要内存里真有师才算游戏连接完成。
+        in_game: bool | None = None
+        if connected:
+            try:
+                in_game, ig_detail = live.in_game()
+            except Exception as exc:  # noqa: BLE001
+                in_game, ig_detail = None, f"进档判据读不到（{type(exc).__name__}）"
+            if in_game is False:
+                connected = False
+                detail = f"{detail}；{ig_detail}——进了地图会自动继续"
+            elif in_game:
+                detail += f"，{ig_detail}"
+            else:
+                detail += f"；{ig_detail}"
         steps.append({"key": "game", "label": "游戏连接", "done": connected,
                       "detail": detail, "required": True})
-
         # ② 存档解析
         try:
             w = self._watcher
@@ -6567,9 +6610,17 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 else:
                     hint = self._player_hint()
                     if hint.get("name") or hint.get("tag"):
-                        player_done = True
-                        detail = (f"按存档 {hint.get('name') or hint.get('tag')}"
-                                  "（说一句「我玩的是X」可锁定）")
+                        # 0.17.11：存档里的玩家国要和内存对得上——硬盘上这份档可能是上一局/别人的
+                        live_n = self._units_of_country_named(str(hint.get("name") or hint.get("tag") or ""))
+                        if live_n == 0 and in_game:
+                            player_done = False
+                            detail = (f"存档说 {hint.get('name') or hint.get('tag')}，但内存里它一个师都没有"
+                                      "——这份档可能不是这局；说一句「我玩的是X」")
+                        else:
+                            player_done = True
+                            detail = (f"按存档 {hint.get('name') or hint.get('tag')}"
+                                      + (f"（内存里 {live_n} 个师，对得上）" if live_n else "")
+                                      + "；说一句「我玩的是X」可锁定")
                     else:
                         detail = "存档里没有玩家国名；说一句「我玩的是X」"
             except Exception as exc:  # noqa: BLE001
