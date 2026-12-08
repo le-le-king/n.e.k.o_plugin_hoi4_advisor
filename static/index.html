@@ -2079,6 +2079,11 @@ button.small { padding: 4px 10px; font-size: 12px; }
       } else if (st.running) {          // 上次没跑完（面板关了又开）
         applyStart(st);
         pollStart();
+      } else {
+        // 0.17.11：换了局（或第一次开）不再拿上一局的「就绪」充数——提示点一次启动游戏
+        $('s0-note').className = 'note';
+        $('s0-note').textContent = (st.same_game === false && st.ready === false ? '这是一局新的，' : '') +
+          '点「启动游戏」开始（游戏要先读进存档、进了地图）。';
       }
     } catch (e) {
       // 闸门问不到就当没接上，别把人挡在错误页外面
