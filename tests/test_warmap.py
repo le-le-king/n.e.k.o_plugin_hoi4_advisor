@@ -61,7 +61,10 @@ def test_render_advance_map(tmp_path):
     out = tmp_path / "plan.png"
     info = W.render(sit, base, plan, pic, None, None, title="德波战争形势图 · 1939年9月1日 · 参谋部拟",
                     subtitle="战役 · 先给主人看", footnote="数据：测试", out_path=out, focus=[1, 4, 5, 7], width=800)
-    assert out.exists() and info["width"] == 800 and info["height"] >= 400
+    assert out.exists() and info["width"] == 800 + 430 + 430 and info["height"] >= 400     # 地图 800 + 右侧面板 430
+    panel = arr[:, 800:]
+    assert int((np.abs(panel - np.array((246, 242, 232))).max(axis=2) <= 2).sum()) > 1000   # 面板纸色
+    assert int((np.abs(panel - np.array((40, 36, 32))).max(axis=2) <= 30).sum()) > 200        # 面板里有字
     from PIL import Image
     arr = np.asarray(Image.open(out).convert("RGB")).astype(int)
 
@@ -82,7 +85,7 @@ def test_render_encircle_map(tmp_path):
             "pocket_divs": 9, "pocket_provs": [2, 5], "phase1": [[2, 5], [6, 5]], "phase2": [5]}
     out = tmp_path / "enc.png"
     info = W.render(sit, base, plan, None, None, None, title="合围计划", subtitle="包饺子", out_path=out, focus=[2, 5, 6], width=800)
-    assert out.exists() and info["width"] == 800
+    assert out.exists() and info["width"] == 800 + 430
     from PIL import Image
     arr = np.asarray(Image.open(out).convert("RGB")).astype(int)
     assert int((np.abs(arr - np.array((170, 30, 30))).max(axis=2) <= 8).sum()) > 10      # 捏口圈
