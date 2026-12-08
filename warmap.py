@@ -280,15 +280,21 @@ def render(sit: dict, base: BaseMap, plan: dict | None, pic: dict | None, analys
     front_img = Image.fromarray((front * 255).astype(np.uint8), "L")
     # ── 裁图 ──
     cent = base.centroids
-    rows_all = [int(r["prov"]) for s in (pic or {}).get("sections") or [] for r in s["rows"]]
-    pts_all = [cent[p] for p in (focus or rows_all) if p in cent] or list(cent.values())
+    # 默认画面 = 主攻格所在段 + 轴线（12-09：生成关于谁的计划就画多大）
+    me = int(((plan or {}).get("main_effort") or 0))
+    main_sec = next((s for s in (pic or {}).get("sections") or [] if me and me in {int(r["prov"]) for r in s["rows"]}), None)
+    default_focus = {int(r["prov"]) for r in (main_sec or {}).get("rows") or []} | set(((plan or {}).get("axis") or {}).get("path") or [])
+    if not default_focus:
+        default_focus = {int(r["prov"]) for s in (pic or {}).get("sections") or [] for r in s["rows"]}
+    pts_all = [cent[p] for p in (focus or default_focus) if p in cent] or list(cent.values())
     xs = [p[0] for p in pts_all]
     ys = [p[1] for p in pts_all]
-    mx = max(30.0, (max(xs) - min(xs)) * 0.12 + 20)
-    my = max(30.0, (max(ys) - min(ys)) * 0.12 + 20)
+    mx = max(24.0, (max(xs) - min(xs)) * 0.06 + 12)
+    my = max(24.0, (max(ys) - min(ys)) * 0.06 + 12)
     cx0, cx1 = max(0, int(min(xs) - mx)), min(W, int(max(xs) + mx))
     cy0, cy1 = max(0, int(min(ys) - my)), min(H, int(max(ys) + my))
     aspect = 16 / 10
+    # 内容本来就窄/扁时不硬撑成 16:10，只保证不小于 4:3 到 2:1 之间
     w, h = cx1 - cx0, cy1 - cy0
     if w / max(1, h) < aspect:
         need = int(h * aspect)

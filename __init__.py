@@ -7543,7 +7543,10 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                "type": plan.get("type"), "enemy": en or "", "source": inputs["source"], "date": inputs["sit"].get("date"),
                "ok": bool(plan.get("ok"))}
         if render and plan.get("ok"):
-            focus = sorted({int(r["prov"]) for s in pic.get("sections") or [] for r in s["rows"]}
+            # 12-09 用户：「生成关于谁的作战计划就画多大地图，没用的别画」——画面只装主攻格所在的那一段正面
+            # 加推进轴线（合围就装突出部和两钳），不把整条边境、整个国家铺进来；钉住的别段在命令里写着，不强行画进去
+            # 画面 = 突破正面（主攻格沿边境 2 跳内的接壤省 + 对面的我方省）+ 推进轴线；合围 = 突出部 + 两钳
+            focus = sorted(set(plan.get("frontage") or []) | set(plan.get("our_provs") or [])
                            | set((plan.get("axis") or {}).get("path") or [])
                            | set(plan.get("pocket_provs") or []) | set(plan.get("pincer_a") or []) | set(plan.get("pincer_b") or []))
             title = f"{en or '全线'}战争形势图 · {inputs.get('title_date') or time.strftime('%m-%d %H:%M')} · 参谋部拟"

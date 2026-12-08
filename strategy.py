@@ -403,6 +403,7 @@ def plan_campaign(sit: dict, pic: dict, geo, supply: dict | None, adj: dict, mai
             "country": country, "other_fronts": other_fronts, "order": order,
             "scale_why": "；".join(reasons) or "单一方向、目标近、没有后路风险",
             "main_effort": int(main_effort), "axis": axis, "phase1": phase1, "phase2": phase2,
+            "frontage": sorted(near_rows), "our_provs": our_provs,
             "committed": committed, "second_echelon": second, "pins": pins, "neutral": neutral, "risks": risks,
             "candidates": an["candidates"]}
 
