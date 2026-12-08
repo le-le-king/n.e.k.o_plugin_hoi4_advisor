@@ -313,6 +313,16 @@
 
     <div id="s6-table" style="margin-top:12px;max-height:420px;overflow:auto"></div>
 
+    <h2 style="margin-top:14px;font-size:15px">战略计划图 <span class="muted small">（她看薄弱点 → 定计划 → 出形势图；游戏里按 F10 弹出）</span></h2>
+    <div class="row" style="margin-top:6px">
+      <input type="text" id="plan-enemy" placeholder="目标国名，比如「波兰」（空 = 全线）" style="flex:1">
+      <button class="primary" id="plan-make">出一张计划图</button>
+      <button class="ghost" id="plan-open">打开图片</button>
+    </div>
+    <div class="note" id="plan-note"></div>
+    <pre id="plan-text" style="background:#fbf8f1;color:#3a342e;font-size:12px;line-height:1.5;padding:10px;border-radius:8px;max-height:260px;overflow:auto;white-space:pre-wrap;display:none"></pre>
+    <div id="plan-img-wrap" style="display:none;margin-top:8px"><img id="plan-img" alt="战略计划图" style="max-width:100%;border:1px solid #c9c2b4;border-radius:6px"></div>
+
     <h2 style="margin-top:14px;font-size:15px">插件日志（实时）</h2>
     <p class="hint">猫娘调了哪些工具、插件回了什么，都在这里实时滚动。</p>
     <pre id="s6-log" style="background:#0b1020;color:#cfe1ff;font-size:12px;line-height:1.5;padding:10px;border-radius:8px;max-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-all">读取中…</pre>
