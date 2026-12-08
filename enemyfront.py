@@ -242,6 +242,8 @@ class FrontWatcher:
         """算一次并比对（线程里每 5 秒一次；也给「画前线」和工具直接用）。"""
         pic = self._compute()
         if pic is None:
+            # 算不出（没进档/不知道玩哪国）就把上一张忘掉：下一张是"第一张"，不拿它和过时的图比
+            self.last = None
             return None
         d = diff_front(self.last, pic)
         self.last, self.last_diff = pic, d

@@ -758,9 +758,19 @@ class HoI4AdvisorPlugin(NekoPluginBase):
             names = {int(k): str(v) for k, v in (cm.get("names") or {}).items()}
             hint = self._player_hint() or {}
             ours_name = str(hint.get("name") or hint.get("tag") or "").strip()
+            # 12-08 真机：插件刚起、存档还没解析出来时 ours_name 是空，第一张敌情图把**所有**国家
+            # （含德国自己）都当成敌人；存档一解析完图就整个变了 → 5 秒后「多处新接壤」叫她，
+            # 她说「苏军压上来了」——其实什么都没发生。不知道玩的是哪国就不算，等知道了再算第一张。
+            if not ours_name:
+                return None
+            try:
+                ig, _igd = live.in_game()
+            except Exception:  # noqa: BLE001
+                ig = None
+            if ig is False:
+                return None                      # 主菜单/读档中：没有敌情
             friend = {str(x) for x in (live._friendly_names() or ()) if x}
-            if ours_name:
-                friend.add(ours_name)
+            friend.add(ours_name)
             rd = getattr(live, "reader", None)
             if rd is not None and rd.enabled():
                 ubp = rd.units_by_prov(max_age=60.0) or {}
@@ -782,6 +792,8 @@ class HoI4AdvisorPlugin(NekoPluginBase):
                 for k in slot:
                     if ours_name and (k == ours_name or k in ours_name or ours_name in k):
                         ours.add(int(p))
+            if not ours:
+                return None                      # 名字对不上分布表里的任何国家：不知道谁是"我们"，不算
             for p in ours:
                 c = ctrl.get(p)
                 if c is not None and names.get(c):
@@ -899,7 +911,9 @@ class HoI4AdvisorPlugin(NekoPluginBase):
         was_active = bool(route.status().get("route_active"))
         if not route.start():
             return
-        text = f"【参谋部通报·不是玩家】{line}。当前：{self._enemy_front_summary(pic)}。"
+        hint0 = self._player_hint() or {}
+        text = (f"【参谋部通报·不是玩家】（我方 {hint0.get('name') or hint0.get('tag') or '?'}，"
+                f"这是敌人的部署变化，不是你的部队）{line}。当前：{self._enemy_front_summary(pic)}。")
         reply, cmd = "", ""
         try:
             got = route.author_chat(voicebrain.build_messages(
