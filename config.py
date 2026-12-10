@@ -104,6 +104,7 @@ _DEFAULT_CONFIG = {
     "hud_voice": True,            # 命令窗开着就把按住说话也拉起来
     "hud_lock_key": "F11",        # 锁定/解锁两个窗
     "hud_tasks_key": "F9",        # 开关任务窗（F12 被 Steam 截图占着）
+    "hud_plan_key": "F10",        # 弹出最近的战略计划图（0.18.3；没装看图器就只写日志）
     "hud_chat_width": 380,
     "hud_tasks_width": 330,
     # ── reader 版（0.17.1）────────────────────────
