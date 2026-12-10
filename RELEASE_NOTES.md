@@ -1,3 +1,8 @@
+0.18.4 配置项与文档（2026-12-10）
+
+- hud_plan_key（默认 F10）进 config.DEFAULTS
+- 开发交接文档 开发文档_给下一个Agent.md
+
 0.18.0 薄弱点、战役计划、战争形势图（2026-12-09）
 
 - strategy.py：薄弱点五因子与定性；find_axis（穿敌境找目标，避山地沼泽）；plan_campaign（两阶段/钉住段/第二梯队/后路与补给风险/规模规矩）；find_salients + plan_encirclement（突出部、两肩、捏口点、按后方可达性算被围敌军，围不住就拒绝）
